@@ -1,6 +1,6 @@
 //! Offscreen rendering of the dock (`--dump file.png`) for visual checks without a screenshot tool.
 
-use crate::app_icons::AppIcons;
+use gfx::AppIcons;
 use crate::theme::{FONT_FAMILY, ICON_SIZE};
 use crate::{config, desktop::DesktopIndex, items, ui};
 use gfx::{Fonts, Pixmap};

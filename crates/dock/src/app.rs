@@ -1,7 +1,7 @@
 //! Wayland side: the dock surface, the hover strip, pointer input, window tracking and the event loop.
 //! Exactly one of the two surfaces exists at a time: the dock while visible, else the 2px strip.
 
-use crate::app_icons::AppIcons;
+use gfx::AppIcons;
 use crate::items::{self, Item};
 use crate::theme::*;
 use crate::toplevels::{self, Toplevel};
@@ -300,8 +300,9 @@ impl App {
         let Some(item) = self.items.get(index) else { return };
         let window = items::window_to_focus(item, &self.toplevels).filter(|_| !new_instance);
         let Some(window) = window else {
-            if let Some(exec) = &item.exec {
-                launch::launch(exec);
+            match &item.exec {
+                Some(exec) => launch::launch(exec),
+                None => launch::log(&format!("no Exec to launch for: {}", item.name)),
             }
             return;
         };

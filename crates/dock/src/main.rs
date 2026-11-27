@@ -2,7 +2,6 @@
 //! bottom-edge hover strip, all in one process (replaces ironbar, dock-hotspot and dock-intellihide).
 
 mod app;
-mod app_icons;
 mod config;
 mod desktop;
 mod items;

@@ -1,7 +1,7 @@
 //! Application icon lookup (icon theme dirs, hicolor, pixmaps) with a per-size cache.
 
-use gfx::Pixmap;
-use gfx::icons::load_image;
+use crate::icons::load_image;
+use tiny_skia::Pixmap;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
@@ -9,6 +9,7 @@ const THEMES: [&str; 2] = ["Papirus-Dark", "hicolor"];
 const SIZE_DIRS: [u32; 11] = [16, 22, 24, 32, 42, 48, 64, 96, 128, 192, 256];
 const LARGE_SIZE_DIRS: [u32; 2] = [512, 1024];
 const EXTENSIONS: [&str; 2] = ["svg", "png"];
+const SYMBOLIC_DIR: &str = "symbolic";
 
 pub struct AppIcons {
     roots: Vec<PathBuf>,
@@ -36,6 +37,7 @@ fn raster_sizes(target_px: u32) -> Vec<u32> {
 fn find_in_root(root: &Path, name: &str, target_px: u32) -> Option<PathBuf> {
     let mut dirs: Vec<String> = vec!["scalable".to_owned()];
     dirs.extend(raster_sizes(target_px).into_iter().map(|size| format!("{size}x{size}")));
+    dirs.push(SYMBOLIC_DIR.to_owned());
     for category in ["apps", ""] {
         for dir in &dirs {
             for ext in EXTENSIONS {

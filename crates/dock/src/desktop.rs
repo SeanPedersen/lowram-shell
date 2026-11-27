@@ -27,7 +27,11 @@ fn application_dirs() -> Vec<PathBuf> {
     dirs.into_iter().map(|dir| dir.join("applications")).collect()
 }
 
+const END_OF_OPTIONS: &str = "--";
+
 /// Drops `%u`-style field codes; the result is run through `sh -c`.
+/// An end-of-options `--` left dangling by a removed code (`app -- %U`) is dropped too, since some
+/// apps reject it when no argument follows.
 fn clean_exec(exec: &str) -> String {
     let mut cleaned = String::with_capacity(exec.len());
     let mut chars = exec.chars().peekable();
@@ -41,7 +45,46 @@ fn clean_exec(exec: &str) -> String {
             _ => {}
         }
     }
-    cleaned.trim().to_owned()
+    let cleaned = cleaned.trim();
+    let without_dangling = cleaned.strip_suffix(END_OF_OPTIONS).filter(|rest| rest.ends_with(char::is_whitespace));
+    without_dangling.unwrap_or(cleaned).trim_end().to_owned()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{DesktopIndex, clean_exec};
+    use std::path::PathBuf;
+
+    fn index_of(stems: &[&str]) -> DesktopIndex {
+        let files = stems.iter().map(|stem| (stem.to_lowercase(), PathBuf::from(format!("/nonexistent/{stem}.desktop")))).collect();
+        DesktopIndex { files }
+    }
+
+    #[test]
+    fn id_ending_in_desktop_is_matched_as_given() {
+        let index = index_of(&["org.telegram.desktop", "org.telegram"]);
+        let found = index.path_by_id("org.telegram.desktop");
+        assert_eq!(found, Some(&PathBuf::from("/nonexistent/org.telegram.desktop.desktop")));
+    }
+
+    #[test]
+    fn desktop_suffix_on_the_id_is_stripped_when_needed() {
+        let index = index_of(&["signal"]);
+        assert_eq!(index.path_by_id("Signal.desktop"), Some(&PathBuf::from("/nonexistent/signal.desktop")));
+        assert_eq!(index.path_by_id("missing"), None);
+    }
+
+    #[test]
+    fn dangling_end_of_options_is_dropped() {
+        assert_eq!(clean_exec("Telegram -- %U"), "Telegram");
+    }
+
+    #[test]
+    fn field_codes_and_plain_commands_are_kept_sane() {
+        assert_eq!(clean_exec("chromium %U"), "chromium");
+        assert_eq!(clean_exec("app --flag 100%%"), "app --flag 100%");
+        assert_eq!(clean_exec("app -- keep"), "app -- keep");
+    }
 }
 
 pub fn parse(path: &Path) -> Option<DesktopEntry> {
@@ -89,10 +132,17 @@ impl DesktopIndex {
     }
 
     /// Finds an entry by file name (case-insensitive); the first directory in the search order wins.
+    /// The id may carry a `.desktop` suffix, but it can also be part of the name itself
+    /// (`org.telegram.desktop.desktop`), so the id as given is tried before the stripped one.
     pub fn by_id(&self, id: &str) -> Option<DesktopEntry> {
-        let wanted = id.trim_end_matches(".desktop").to_lowercase();
-        let (_, path) = self.files.iter().find(|(stem, _)| *stem == wanted)?;
-        parse(path)
+        parse(self.path_by_id(id)?)
+    }
+
+    fn path_by_id(&self, id: &str) -> Option<&PathBuf> {
+        let given = id.to_lowercase();
+        let stripped = given.strip_suffix(".desktop");
+        let mut candidates = std::iter::once(given.as_str()).chain(stripped);
+        candidates.find_map(|wanted| self.files.iter().find(|(stem, _)| stem == wanted).map(|(_, path)| path))
     }
 
     /// Finds an entry whose `StartupWMClass` (or file name) matches a window's app id.

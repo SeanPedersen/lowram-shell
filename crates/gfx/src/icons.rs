@@ -125,3 +125,29 @@ fn fit_into_square(mut source: Pixmap, size_px: u32) -> Option<Pixmap> {
 pub fn blit(target: &mut Pixmap, source: &Pixmap, x: i32, y: i32) {
     target.draw_pixmap(x, y, source.as_ref(), &tiny_skia::PixmapPaint::default(), Transform::identity(), None);
 }
+
+const ARGB_BYTES: usize = 4;
+
+/// Builds an icon from a StatusNotifier pixmap (network-order ARGB32 bytes), fitted into a `size_px` square.
+pub fn from_argb_bytes(width: u32, height: u32, argb: &[u8], size_px: u32) -> Option<Pixmap> {
+    if width == 0 || height == 0 || argb.len() < width as usize * height as usize * ARGB_BYTES {
+        return None;
+    }
+    let mut pixmap = Pixmap::new(width, height)?;
+    for (dst, src) in pixmap.data_mut().chunks_exact_mut(ARGB_BYTES).zip(argb.chunks_exact(ARGB_BYTES)) {
+        let alpha = src[0] as u32;
+        let premultiply = |channel: u8| ((channel as u32 * alpha + 127) / 255) as u8;
+        dst.copy_from_slice(&[premultiply(src[1]), premultiply(src[2]), premultiply(src[3]), src[0]]);
+    }
+    fit_into_square(pixmap, size_px)
+}
+
+/// Recolors a monochrome (symbolic) icon: keeps the alpha channel, replaces the colour.
+pub fn tint(icon: &mut Pixmap, color: Color) {
+    for pixel in icon.data_mut().chunks_exact_mut(4) {
+        let alpha = pixel[3] as f32 / 255.0;
+        pixel[0] = (color.red() * alpha * 255.0).round() as u8;
+        pixel[1] = (color.green() * alpha * 255.0).round() as u8;
+        pixel[2] = (color.blue() * alpha * 255.0).round() as u8;
+    }
+}
