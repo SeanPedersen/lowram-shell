@@ -25,6 +25,10 @@ pub const HOTSPOT_HEIGHT: u32 = 2;
 pub const HOTSPOT_WIDTH_PERCENT: u32 = 60;
 pub const FALLBACK_OUTPUT_WIDTH: u32 = 1920;
 
+/// Horizontal pointer travel before a press on a pinned item becomes a drag.
+pub const DRAG_THRESHOLD_PX: f32 = 6.0;
+pub const MENU_MIN_WIDTH: f32 = 170.0;
+
 pub const HIDE_GRACE_MS: u64 = 600;
 pub const REVEAL_SAFETY_MS: u64 = 2500;
 

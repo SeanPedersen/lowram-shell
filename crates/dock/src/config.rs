@@ -64,3 +64,12 @@ pub fn favorites() -> Vec<String> {
         .map(str::to_owned)
         .collect()
 }
+
+/// Persists the pinned list (replaces the file; comments are not preserved).
+pub fn save_favorites(ids: &[&str]) -> std::io::Result<()> {
+    let path = config_path("dock-favorites").ok_or(std::io::ErrorKind::NotFound)?;
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    std::fs::write(path, ids.join("\n") + "\n")
+}

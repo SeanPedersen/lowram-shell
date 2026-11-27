@@ -8,6 +8,9 @@ pub struct Item {
     pub name: String,
     pub icon_name: Option<String>,
     pub exec: Option<String>,
+    /// Desktop-file id (stem) when a `.desktop` entry was found; what gets written when pinning.
+    desktop_id: Option<String>,
+    pub pinned: bool,
     match_keys: Vec<String>,
     /// Indices into the toplevel list.
     pub windows: Vec<usize>,
@@ -22,11 +25,14 @@ impl Item {
             name: id.to_owned(),
             icon_name: Some(id.to_owned()),
             exec: None,
+            desktop_id: None,
+            pinned: false,
             match_keys: Vec::new(),
             windows: Vec::new(),
             focused: false,
         };
         if let Some(entry) = entry {
+            item.desktop_id = Some(entry.stem.clone());
             match_keys.push(entry.stem.to_lowercase());
             match_keys.extend(entry.wm_class.iter().map(|class| class.to_lowercase()));
             if !entry.name.is_empty() {
@@ -45,28 +51,51 @@ impl Item {
         self.match_keys.contains(&wanted)
     }
 
+    /// Same app identity without windows or focus.
+    fn fresh(&self) -> Self {
+        Self {
+            id: self.id.clone(),
+            name: self.name.clone(),
+            icon_name: self.icon_name.clone(),
+            exec: self.exec.clone(),
+            desktop_id: self.desktop_id.clone(),
+            pinned: self.pinned,
+            match_keys: self.match_keys.clone(),
+            windows: Vec::new(),
+            focused: false,
+        }
+    }
+
+    /// Can be written to the favorites file and found again by desktop-file id.
+    pub fn can_pin(&self) -> bool {
+        self.pinned || self.desktop_id.is_some()
+    }
+
+    /// This app as a pinned favorite (id switches to the desktop-file id).
+    pub fn as_favorite(&self) -> Self {
+        let mut favorite = self.fresh();
+        favorite.id = self.desktop_id.clone().unwrap_or_else(|| self.id.clone());
+        favorite.pinned = true;
+        favorite
+    }
+
     pub fn is_running(&self) -> bool {
         !self.windows.is_empty()
     }
 }
 
 pub fn favorites_to_items(favorites: &[String], index: &DesktopIndex) -> Vec<Item> {
-    favorites.iter().map(|id| Item::from_entry(id, index.by_id(id))).collect()
+    favorites
+        .iter()
+        .map(|id| Item { pinned: true, ..Item::from_entry(id, index.by_id(id)) })
+        .collect()
 }
 
 /// Rebuilds window assignments; running apps without a favorite are appended in window order.
 pub fn assign_windows(favorites: &[Item], toplevels: &[Toplevel], index: &DesktopIndex) -> Vec<Item> {
     let mut items: Vec<Item> = favorites
         .iter()
-        .map(|fav| Item {
-            id: fav.id.clone(),
-            name: fav.name.clone(),
-            icon_name: fav.icon_name.clone(),
-            exec: fav.exec.clone(),
-            match_keys: fav.match_keys.clone(),
-            windows: Vec::new(),
-            focused: false,
-        })
+        .map(Item::fresh)
         .collect();
     for (window_index, toplevel) in toplevels.iter().enumerate() {
         if !toplevel.done || toplevel.app_id.is_empty() {

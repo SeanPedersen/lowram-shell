@@ -23,9 +23,19 @@ fn item_size() -> (f32, f32) {
     (width, height)
 }
 
+fn item_pitch() -> f32 {
+    item_size().0 + 2.0 * ITEM_MARGIN_X
+}
+
+/// Slot under horizontal position `x`, clamped to `0..slot_count` (used while dragging).
+pub fn slot_at(x: f32, slot_count: usize) -> usize {
+    let raw = ((x - DOCK_PADDING_X) / item_pitch()).floor();
+    raw.clamp(0.0, slot_count.saturating_sub(1) as f32) as usize
+}
+
 pub fn layout(item_count: usize) -> Layout {
     let (item_w, item_h) = item_size();
-    let pitch = item_w + 2.0 * ITEM_MARGIN_X;
+    let pitch = item_pitch();
     let items = (0..item_count)
         .map(|index| Area::new(DOCK_PADDING_X + ITEM_MARGIN_X + index as f32 * pitch, DOCK_PADDING_TOP, item_w, item_h))
         .collect();
@@ -94,6 +104,14 @@ mod tests {
         let (one, three) = (layout(1), layout(3));
         assert!(three.size.0 > one.size.0);
         assert_eq!(three.items.len(), 3);
+    }
+
+    #[test]
+    fn slot_at_clamps_to_range() {
+        let dock = layout(3);
+        assert_eq!(slot_at(-50.0, 3), 0);
+        assert_eq!(slot_at(dock.items[1].center_x(), 3), 1);
+        assert_eq!(slot_at(10_000.0, 3), 2);
     }
 
     #[test]

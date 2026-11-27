@@ -3,7 +3,7 @@
 use gfx::AppIcons;
 use crate::theme::{FONT_FAMILY, icon_size, ROW_ICON_SIZE};
 use crate::window_list::{self, Hit, ListView, WindowRow};
-use crate::{config, desktop::DesktopIndex, items, ui};
+use crate::{config, menu, desktop::DesktopIndex, items, ui};
 use gfx::{Fonts, Pixmap};
 
 const PREVIEW_SCALE: i32 = 2;
@@ -61,5 +61,17 @@ pub fn dump_window_list_png(path: &str) -> Result<(), String> {
     let mut pixmap = Pixmap::new((layout.size.0 * scale).ceil() as u32, (layout.size.1 * scale).ceil() as u32)
         .ok_or("pixmap size")?;
     window_list::paint(&mut pixmap, &fonts, &layout, &view, Some(Hit::Close(1)), scale);
+    pixmap.save_png(path).map_err(|error| error.to_string())
+}
+
+/// Renders the context menu with sample entries (`--dump-menu file.png`).
+pub fn dump_menu_png(path: &str) -> Result<(), String> {
+    let fonts = Fonts::load(FONT_FAMILY).ok_or("cannot load font")?;
+    let labels = ["Unpin from dock"];
+    let layout = menu::layout(&fonts, &labels);
+    let scale = PREVIEW_SCALE as f32;
+    let mut pixmap = Pixmap::new((layout.size.0 * scale).ceil() as u32, (layout.size.1 * scale).ceil() as u32)
+        .ok_or("pixmap size")?;
+    menu::paint(&mut pixmap, &fonts, &layout, &labels, Some(0), scale);
     pixmap.save_png(path).map_err(|error| error.to_string())
 }

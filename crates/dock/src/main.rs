@@ -6,6 +6,7 @@ mod config;
 mod desktop;
 mod items;
 mod launch;
+mod menu;
 mod preview;
 mod theme;
 mod toplevels;
@@ -35,6 +36,10 @@ fn main() -> ExitCode {
     if args.first().map(String::as_str) == Some("--dump-windows") {
         let path = args.get(1).map(String::as_str).unwrap_or("dock-windows.png");
         return report(preview::dump_window_list_png(path));
+    }
+    if args.first().map(String::as_str) == Some("--dump-menu") {
+        let path = args.get(1).map(String::as_str).unwrap_or("dock-menu.png");
+        return report(preview::dump_menu_png(path));
     }
     let Some(_lock) = acquire_instance_lock() else {
         eprintln!("dock: already running");

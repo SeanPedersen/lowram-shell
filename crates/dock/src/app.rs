@@ -6,6 +6,7 @@ use crate::items::{self, Item};
 use crate::theme::*;
 use crate::toplevels::{self, Toplevel};
 use crate::ui::{self, ItemView};
+use crate::menu;
 use crate::visibility::Visibility;
 use crate::window_list::{self, Hit, ListView, WindowRow};
 use crate::{config, desktop::DesktopIndex, launch};
@@ -30,7 +31,7 @@ use smithay_client_toolkit::{
     registry_handlers,
     seat::{
         Capability, SeatHandler, SeatState,
-        pointer::{BTN_LEFT, BTN_MIDDLE, CursorIcon, PointerEvent, PointerEventKind, PointerHandler, ThemeSpec, ThemedPointer},
+        pointer::{BTN_LEFT, BTN_MIDDLE, BTN_RIGHT, CursorIcon, PointerEvent, PointerEventKind, PointerHandler, ThemeSpec, ThemedPointer},
     },
     shell::{
         WaylandSurface,
@@ -66,6 +67,37 @@ struct WindowList {
     pressed: Option<Hit>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum MenuAction {
+    Pin,
+    Unpin,
+}
+
+impl MenuAction {
+    fn label(self) -> &'static str {
+        match self {
+            MenuAction::Pin => "Pin to dock",
+            MenuAction::Unpin => "Unpin from dock",
+        }
+    }
+}
+
+/// Context menu popup floating above the dock item `item_id`.
+struct ContextMenu {
+    surface: Surface,
+    item_id: String,
+    actions: Vec<MenuAction>,
+    layout: menu::Layout,
+    hover: Option<usize>,
+}
+
+/// A press on a pinned item; becomes a reorder drag once the pointer travels far enough.
+struct Drag {
+    item_id: String,
+    press_x: f32,
+    active: bool,
+}
+
 struct App {
     registry_state: RegistryState,
     seat_state: SeatState,
@@ -86,6 +118,8 @@ struct App {
     dock: Option<Surface>,
     hotspot: Option<Surface>,
     list: Option<WindowList>,
+    menu: Option<ContextMenu>,
+    drag: Option<Drag>,
     /// Item whose list opens when `LIST_OPEN_DELAY_MS` elapsed and it is still hovered.
     pending_list: Option<String>,
     pointer: Option<ThemedPointer>,
@@ -155,6 +189,8 @@ impl App {
             dock: None,
             hotspot: None,
             list: None,
+            menu: None,
+            drag: None,
             pending_list: None,
             pointer: None,
             seat: None,
@@ -188,6 +224,9 @@ impl App {
         self.resize_dock_if_needed();
         self.draw_dock();
         self.refresh_list();
+        if self.menu.as_ref().is_some_and(|menu| !self.items.iter().any(|item| item.id == menu.item_id)) {
+            self.menu = None;
+        }
     }
 
     fn hide_if_pointer_away(&mut self) {
@@ -204,6 +243,8 @@ impl App {
         if !want_dock && self.dock.is_some() {
             self.dock = None;
             self.list = None;
+            self.menu = None;
+            self.drag = None;
             self.pending_list = None;
             self.hover = None;
             self.pressed = None;
@@ -366,6 +407,7 @@ impl App {
     fn pointer_gone(&mut self) {
         self.pending_list = None;
         self.close_list();
+        self.menu = None;
         self.after(HIDE_GRACE_MS.saturating_sub(LIST_CLOSE_DELAY_MS), App::hide_if_pointer_away);
     }
 
@@ -385,18 +427,24 @@ impl App {
         }
         let layout = window_list::layout(&self.fonts, &self.item_titles(item));
         let size = (layout.size.0.ceil() as u32, layout.size.1.ceil() as u32);
-        let dock_layout = ui::layout(self.items.len());
-        let Some(item_position) = self.items.iter().position(|candidate| candidate.id == item_id) else { return };
-        let dock_left = (self.output_width() as f32 - dock_layout.size.0) / 2.0;
-        let item_center = dock_left + dock_layout.items[item_position].center_x();
-        let max_left = (self.output_width() as f32 - size.0 as f32 - LIST_EDGE_MARGIN).max(LIST_EDGE_MARGIN);
-        let left = (item_center - size.0 as f32 / 2.0).clamp(LIST_EDGE_MARGIN, max_left);
-        let bottom = dock_layout.size.1 + LIST_GAP_ABOVE_DOCK;
-        let Some(surface) = self.create_surface(Layer::Top, "dock-windows", size, self.scale, Some((bottom as i32, left as i32))) else {
+        let Some(placement) = self.popup_placement(item_id, size.0) else { return };
+        let Some(surface) = self.create_surface(Layer::Top, "dock-windows", size, self.scale, Some(placement)) else {
             return;
         };
         self.list = Some(WindowList { surface, item_id: item_id.to_owned(), layout, hover: None, pressed: None });
         self.draw_dock();
+    }
+
+    /// (bottom, left) margins for a popup of `width` centered above the item, kept on screen.
+    fn popup_placement(&self, item_id: &str, width: u32) -> Option<(i32, i32)> {
+        let dock_layout = ui::layout(self.items.len());
+        let position = self.items.iter().position(|candidate| candidate.id == item_id)?;
+        let dock_left = (self.output_width() as f32 - dock_layout.size.0) / 2.0;
+        let item_center = dock_left + dock_layout.items[position].center_x();
+        let max_left = (self.output_width() as f32 - width as f32 - LIST_EDGE_MARGIN).max(LIST_EDGE_MARGIN);
+        let left = (item_center - width as f32 / 2.0).clamp(LIST_EDGE_MARGIN, max_left);
+        let bottom = dock_layout.size.1 + LIST_GAP_ABOVE_DOCK;
+        Some((bottom as i32, left as i32))
     }
 
     /// Keeps an open list in sync with window changes (titles, focus, closed windows).
@@ -515,6 +563,139 @@ impl App {
         }
     }
 
+    fn open_menu(&mut self, index: usize) {
+        let Some(item) = self.items.get(index) else { return };
+        let action = if item.pinned { MenuAction::Unpin } else { MenuAction::Pin };
+        if action == MenuAction::Pin && !item.can_pin() {
+            return;
+        }
+        let item_id = item.id.clone();
+        self.pending_list = None;
+        self.close_list();
+        let actions = vec![action];
+        let labels: Vec<&str> = actions.iter().map(|action| action.label()).collect();
+        let layout = menu::layout(&self.fonts, &labels);
+        let size = (layout.size.0.ceil() as u32, layout.size.1.ceil() as u32);
+        let Some(placement) = self.popup_placement(&item_id, size.0) else { return };
+        let Some(surface) = self.create_surface(Layer::Top, "dock-menu", size, self.scale, Some(placement)) else { return };
+        self.menu = Some(ContextMenu { surface, item_id, actions, layout, hover: None });
+    }
+
+    fn draw_menu(&mut self) {
+        let scale = self.scale;
+        let Some(menu) = self.menu.as_mut().filter(|menu| menu.surface.configured) else { return };
+        let labels: Vec<&str> = menu.actions.iter().map(|action| action.label()).collect();
+        menu::paint(&mut menu.surface.pixmap, &self.fonts, &menu.layout, &labels, menu.hover, scale as f32);
+        present(&mut menu.surface, scale);
+    }
+
+    fn is_menu_surface(&self, surface: &wl_surface::WlSurface) -> bool {
+        self.menu.as_ref().is_some_and(|menu| menu.surface.layer.wl_surface() == surface)
+    }
+
+    fn menu_pointer(&mut self, connection: &Connection, event: &PointerEvent) {
+        let (x, y) = (event.position.0 as f32, event.position.1 as f32);
+        match event.kind {
+            PointerEventKind::Enter { .. } => {
+                if let Some(pointer) = &self.pointer {
+                    let _ = pointer.set_cursor(connection, CursorIcon::Default);
+                }
+                self.cancel_timers();
+                self.visibility.pointer_entered_dock();
+            }
+            PointerEventKind::Leave { .. } => {
+                self.visibility.pointer_left_dock();
+                if let Some(menu) = self.menu.as_mut() {
+                    menu.hover = None;
+                }
+                self.draw_menu();
+                self.schedule_pointer_gone();
+            }
+            PointerEventKind::Motion { .. } => {
+                let Some(menu) = self.menu.as_mut() else { return };
+                let hover = menu::hit_test(&menu.layout, x, y);
+                if hover != menu.hover {
+                    menu.hover = hover;
+                    self.draw_menu();
+                }
+            }
+            PointerEventKind::Release { button, .. } if button == BTN_LEFT => {
+                let Some(menu) = self.menu.as_ref() else { return };
+                let Some(row) = menu::hit_test(&menu.layout, x, y) else { return };
+                let (action, item_id) = (menu.actions[row], menu.item_id.clone());
+                self.menu = None;
+                self.apply_action(action, &item_id);
+            }
+            _ => {}
+        }
+    }
+
+    fn apply_action(&mut self, action: MenuAction, item_id: &str) {
+        match action {
+            MenuAction::Pin => {
+                let Some(favorite) = self.items.iter().find(|item| item.id == item_id).map(Item::as_favorite) else { return };
+                if self.favorites.iter().any(|existing| existing.id == favorite.id) {
+                    return;
+                }
+                self.favorites.push(favorite);
+            }
+            MenuAction::Unpin => self.favorites.retain(|favorite| favorite.id != item_id),
+        }
+        self.save_favorites();
+        self.hover = None;
+        self.on_toplevels_changed();
+    }
+
+    fn save_favorites(&self) {
+        let ids: Vec<&str> = self.favorites.iter().map(|favorite| favorite.id.as_str()).collect();
+        if let Err(error) = config::save_favorites(&ids) {
+            launch::log(&format!("cannot save favorites: {error}"));
+        }
+    }
+
+    fn begin_press(&mut self, index: usize, x: f32) {
+        self.pressed = Some(index);
+        self.drag = self.items.get(index).filter(|item| item.pinned).map(|item| Drag {
+            item_id: item.id.clone(),
+            press_x: x,
+            active: false,
+        });
+    }
+
+    /// Moves the pressed pinned item to the slot under the pointer; true while a drag is active.
+    fn drag_to(&mut self, x: f32) -> bool {
+        let Some(drag) = self.drag.as_mut() else { return false };
+        if !drag.active && (x - drag.press_x).abs() < DRAG_THRESHOLD_PX {
+            return false;
+        }
+        drag.active = true;
+        let item_id = drag.item_id.clone();
+        self.pressed = None;
+        self.pending_list = None;
+        self.close_list();
+        self.menu = None;
+        let Some(from) = self.favorites.iter().position(|favorite| favorite.id == item_id) else { return true };
+        let to = ui::slot_at(x, self.favorites.len());
+        self.hover = Some(to);
+        if from != to {
+            let favorite = self.favorites.remove(from);
+            self.favorites.insert(to, favorite);
+            self.items = items::assign_windows(&self.favorites, &self.toplevels, &self.index);
+        }
+        self.draw_dock();
+        true
+    }
+
+    /// Ends a press; true when it was a reorder drag (saved, and not a click).
+    fn finish_drag(&mut self) -> bool {
+        if !self.drag.take().is_some_and(|drag| drag.active) {
+            return false;
+        }
+        self.save_favorites();
+        self.pressed = None;
+        true
+    }
+
     fn activate(&mut self, index: usize, new_instance: bool) {
         let Some(item) = self.items.get(index) else { return };
         let window = items::window_to_focus(item, &self.toplevels).filter(|_| !new_instance);
@@ -555,6 +736,9 @@ impl LayerShellHandler for App {
         if self.is_list_surface(layer.wl_surface()) {
             self.list = None;
         }
+        if self.is_menu_surface(layer.wl_surface()) {
+            self.menu = None;
+        }
     }
 
     fn configure(&mut self, _: &Connection, _: &QueueHandle<Self>, layer: &LayerSurface, _: LayerSurfaceConfigure, _: u32) {
@@ -569,6 +753,11 @@ impl LayerShellHandler for App {
                 list.surface.configured = true;
             }
             self.draw_list();
+        } else if self.is_menu_surface(surface) {
+            if let Some(menu) = self.menu.as_mut() {
+                menu.surface.configured = true;
+            }
+            self.draw_menu();
         } else if self.is_hotspot_surface(surface) {
             if let Some(hotspot) = self.hotspot.as_mut() {
                 hotspot.configured = true;
@@ -612,6 +801,10 @@ impl PointerHandler for App {
                 self.list_pointer(connection, event);
                 continue;
             }
+            if self.is_menu_surface(&event.surface) {
+                self.menu_pointer(connection, event);
+                continue;
+            }
             let (x, y) = (event.position.0 as f32, event.position.1 as f32);
             let on_dock = self.is_dock_surface(&event.surface);
             match event.kind {
@@ -630,16 +823,38 @@ impl PointerHandler for App {
                 }
                 PointerEventKind::Leave { .. } if on_dock => {
                     self.visibility.pointer_left_dock();
+                    self.finish_drag();
                     self.hover = None;
                     self.pressed = None;
                     self.draw_dock();
                     self.schedule_pointer_gone();
                 }
-                PointerEventKind::Motion { .. } if on_dock => self.hover_at(x, y),
+                PointerEventKind::Motion { .. } if on_dock => {
+                    if !self.drag_to(x) {
+                        self.hover_at(x, y);
+                    }
+                }
                 PointerEventKind::Press { button, .. } if on_dock && (button == BTN_LEFT || button == BTN_MIDDLE) => {
-                    self.pressed = ui::layout(self.items.len()).hit_test(x, y);
+                    self.menu = None;
+                    match ui::layout(self.items.len()).hit_test(x, y) {
+                        Some(index) if button == BTN_LEFT => self.begin_press(index, x),
+                        hit => {
+                            self.pressed = hit;
+                            self.drag = None;
+                        }
+                    }
                 }
                 PointerEventKind::Release { button, .. } if on_dock => {
+                    if button == BTN_LEFT && self.finish_drag() {
+                        continue;
+                    }
+                    self.drag = None;
+                    if button == BTN_RIGHT {
+                        if let Some(index) = ui::layout(self.items.len()).hit_test(x, y) {
+                            self.open_menu(index);
+                        }
+                        continue;
+                    }
                     let released_on = ui::layout(self.items.len()).hit_test(x, y);
                     let pressed = self.pressed.take();
                     let Some(index) = released_on.filter(|index| Some(*index) == pressed) else { continue };
