@@ -1,7 +1,7 @@
 //! Low-RAM settings window for Wi-Fi and Bluetooth (replaces gnome-control-center panels
 //! and nm-connection-editor / blueman for everyday use). Exits when the window closes.
 //!
-//! Usage: `lowram-settings [wifi|bluetooth | --dump <wifi|bluetooth> <file.png> [--prompt]]`
+//! Usage: `lowram-settings [wifi|bluetooth | --dump <wifi|bluetooth> <file.png> [--prompt] [--expand]]`
 
 mod app;
 mod bluetooth;
@@ -28,7 +28,8 @@ fn run(args: &[String]) -> Result<(), String> {
     match arg(0) {
         Some("--dump") => {
             let with_prompt = args.iter().any(|a| a == "--prompt");
-            render::dump_png(parse_page(arg(1))?, with_prompt, arg(2).unwrap_or("settings.png"))
+            let expand = args.iter().any(|a| a == "--expand");
+            render::dump_png(parse_page(arg(1))?, with_prompt, expand, arg(2).unwrap_or("settings.png"))
         }
         page => app::run(parse_page(page)?),
     }

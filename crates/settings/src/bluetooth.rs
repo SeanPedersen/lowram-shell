@@ -5,12 +5,25 @@ use crate::cmd::{self, CONNECT_TIMEOUT, QUICK_TIMEOUT};
 const BLUETOOTHCTL: &str = "bluetoothctl";
 pub const SCAN_SECONDS: &str = "15";
 
-#[derive(Clone, Debug, PartialEq)]
+/// Extra properties from `bluetoothctl info`; only read for paired devices.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct DeviceInfo {
+    /// BlueZ icon name, e.g. `audio-headset`.
+    pub icon: String,
+    pub trusted: bool,
+    pub blocked: bool,
+    pub battery_percent: Option<u8>,
+    pub rssi_dbm: Option<i32>,
+    pub services: Vec<String>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct Device {
     pub address: String,
     pub name: String,
     pub paired: bool,
     pub connected: bool,
+    pub info: DeviceInfo,
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -19,9 +32,34 @@ pub struct BluetoothState {
     pub devices: Vec<Device>,
 }
 
+const KIND_BY_BLUEZ_ICON: [(&str, &str, &str); 8] = [
+    ("audio-headset", "Headset", "audio-headset-symbolic"),
+    ("audio-headphones", "Headphones", "audio-headphones-symbolic"),
+    ("audio-card", "Speaker", "audio-speakers-symbolic"),
+    ("input-keyboard", "Keyboard", "input-keyboard-symbolic"),
+    ("input-mouse", "Mouse", "input-mouse-symbolic"),
+    ("input-gaming", "Game controller", "input-gaming-symbolic"),
+    ("phone", "Phone", "phone-symbolic"),
+    ("computer", "Computer", "computer-symbolic"),
+];
+const DEFAULT_KIND: &str = "Device";
+const DEFAULT_ICON: &str = "bluetooth-active-symbolic";
+const MAX_LISTED_SERVICES: usize = 4;
+
 impl Device {
-    /// Guesses the icon from the name; avoids one `info` spawn per device.
+    fn kind_entry(&self) -> Option<&'static (&'static str, &'static str, &'static str)> {
+        KIND_BY_BLUEZ_ICON.iter().find(|(icon, ..)| *icon == self.info.icon)
+    }
+
+    pub fn kind(&self) -> &'static str {
+        self.kind_entry().map_or(DEFAULT_KIND, |(_, kind, _)| kind)
+    }
+
+    /// Uses the BlueZ icon when known, else guesses from the name (unpaired devices have no info).
     pub fn icon(&self) -> &'static str {
+        if let Some((.., icon)) = self.kind_entry() {
+            return icon;
+        }
         let name = self.name.to_lowercase();
         let has = |words: &[&str]| words.iter().any(|word| name.contains(word));
         match () {
@@ -32,9 +70,43 @@ impl Device {
             _ if has(&["mouse", "mx master", "trackpad"]) => "input-mouse-symbolic",
             _ if has(&["controller", "gamepad", "dualsense", "xbox"]) => "input-gaming-symbolic",
             _ if has(&["phone", "pixel", "galaxy"]) => "phone-symbolic",
-            _ => "bluetooth-active-symbolic",
+            _ => DEFAULT_ICON,
         }
     }
+
+    /// Human-readable service names, deduplicated and capped.
+    pub fn services_label(&self) -> String {
+        let shown = self.info.services.iter().take(MAX_LISTED_SERVICES).cloned().collect::<Vec<_>>().join(", ");
+        match self.info.services.len().saturating_sub(MAX_LISTED_SERVICES) {
+            0 => shown,
+            extra => format!("{shown} +{extra}"),
+        }
+    }
+}
+
+/// Input: `bluetoothctl info` output. Unknown or missing properties keep their defaults.
+pub fn parse_info(output: &str) -> DeviceInfo {
+    let mut info = DeviceInfo::default();
+    for line in output.lines() {
+        let Some((key, value)) = line.trim().split_once(": ") else { continue };
+        match key {
+            "Icon" => info.icon = value.to_owned(),
+            "Trusted" => info.trusted = value == "yes",
+            "Blocked" => info.blocked = value == "yes",
+            "Battery Percentage" => {
+                info.battery_percent = value.split(['(', ')']).nth(1).and_then(|percent| percent.parse().ok());
+            }
+            "RSSI" => info.rssi_dbm = value.split(['(', ')']).nth(1).and_then(|dbm| dbm.parse().ok()),
+            "UUID" => {
+                let name = value.split(" (").next().unwrap_or(value).trim_end_matches('.').trim().to_owned();
+                if !name.is_empty() && !info.services.contains(&name) {
+                    info.services.push(name);
+                }
+            }
+            _ => {}
+        }
+    }
+    info
 }
 
 /// Input: `Device AA:BB:.. Name` lines.
@@ -63,6 +135,7 @@ pub fn merge(all: &str, paired: &str, connected: &str) -> Vec<Device> {
             connected: connected.iter().any(|(a, _)| *a == address),
             address,
             name,
+            info: DeviceInfo::default(),
         })
         .collect();
     devices.sort_by(|a, b| {
@@ -79,7 +152,11 @@ pub fn read_state() -> BluetoothState {
     let all = cmd::read(BLUETOOTHCTL, &["devices"]);
     let paired = cmd::read(BLUETOOTHCTL, &["devices", "Paired"]);
     let connected = cmd::read(BLUETOOTHCTL, &["devices", "Connected"]);
-    BluetoothState { powered, devices: merge(&all, &paired, &connected) }
+    let mut devices = merge(&all, &paired, &connected);
+    for device in devices.iter_mut().filter(|device| device.paired) {
+        device.info = parse_info(&cmd::read(BLUETOOTHCTL, &["info", &device.address]));
+    }
+    BluetoothState { powered, devices }
 }
 
 pub fn set_powered(powered: bool) {
@@ -138,5 +215,21 @@ mod tests {
     fn reads_power_state() {
         assert!(parse_powered("Controller X\n\tPowered: yes\n"));
         assert!(!parse_powered("Controller X\n\tPowered: no\n"));
+    }
+
+    #[test]
+    fn parses_device_info() {
+        let output = "Device AA (public)\n\tIcon: audio-headset\n\tTrusted: yes\n\tBlocked: no\n\
+            \tUUID: Audio Sink                (0000110b-0000-1000-8000-00805f9b34fb)\n\
+            \tUUID: Advanced Audio Distribu.. (0000110d-0000-1000-8000-00805f9b34fb)\n\
+            \tUUID: Audio Sink                (0000110b-0000-1000-8000-00805f9b34fb)\n\
+            \tRSSI: 0xffffffc4 (-60)\n\tBattery Percentage: 0x50 (80)\n";
+        let info = parse_info(output);
+        assert_eq!(info.icon, "audio-headset");
+        assert!(info.trusted && !info.blocked);
+        assert_eq!(info.services, ["Audio Sink", "Advanced Audio Distribu"]);
+        assert_eq!((info.rssi_dbm, info.battery_percent), (Some(-60), Some(80)));
+        let device = Device { info, ..Device::default() };
+        assert_eq!(device.kind(), "Headset");
     }
 }

@@ -11,7 +11,13 @@ use crate::wifi::{self, WifiState};
 use gfx::{Fonts, Icons, Pixmap};
 use smithay_client_toolkit::{
     compositor::{CompositorHandler, CompositorState},
-    delegate_compositor, delegate_keyboard, delegate_output, delegate_pointer, delegate_registry,
+    data_device_manager::{
+        DataDeviceManagerState, WritePipe,
+        data_device::{DataDevice, DataDeviceHandler},
+        data_offer::{DataOfferHandler, DragOffer},
+        data_source::{CopyPasteSource, DataSourceHandler},
+    },
+    delegate_compositor, delegate_data_device, delegate_keyboard, delegate_output, delegate_pointer, delegate_registry,
     delegate_seat, delegate_shm, delegate_xdg_shell, delegate_xdg_window,
     output::{OutputHandler, OutputState},
     reexports::{
@@ -38,13 +44,14 @@ use smithay_client_toolkit::{
     },
     shm::{Shm, ShmHandler, slot::SlotPool},
 };
+use std::io::Write;
 use std::num::NonZeroU32;
 use std::thread;
 use std::time::Duration;
 use wayland_client::{
     Connection, QueueHandle,
     globals::registry_queue_init,
-    protocol::{wl_keyboard, wl_output, wl_pointer, wl_seat, wl_shm, wl_surface},
+    protocol::{wl_data_device::WlDataDevice, wl_data_device_manager::DndAction, wl_data_source::WlDataSource, wl_keyboard, wl_output, wl_pointer, wl_seat, wl_shm, wl_surface},
 };
 
 const POLL_INTERVAL: Duration = Duration::from_secs(2);
@@ -58,6 +65,7 @@ enum Msg {
     Bluetooth(BluetoothState),
     Finished { result: Result<String, String>, refresh: Page },
     ScanFinished(Page),
+    Password { ssid: String, result: Result<String, String> },
 }
 
 struct Surface {
@@ -68,7 +76,21 @@ struct Surface {
     configured: bool,
 }
 
+/// Text offered on the clipboard; the compositor pulls it through `send_request` while the source lives.
+struct Clipboard {
+    /// Held only to keep the selection alive; dropping it destroys the source.
+    _source: CopyPasteSource,
+    text: String,
+}
+
+const CLIPBOARD_MIME_TYPES: [&str; 4] = ["text/plain;charset=utf-8", "text/plain", "UTF8_STRING", "STRING"];
+
 struct App {
+    data_device_manager: Option<DataDeviceManagerState>,
+    data_device: Option<DataDevice>,
+    clipboard: Option<Clipboard>,
+    last_serial: u32,
+    qh: QueueHandle<App>,
     registry_state: RegistryState,
     seat_state: SeatState,
     output_state: OutputState,
@@ -122,6 +144,11 @@ pub fn run(page: Page) -> Result<(), String> {
     };
 
     let mut app = App {
+        data_device_manager: DataDeviceManagerState::bind(&globals, &qh).ok(),
+        data_device: None,
+        clipboard: None,
+        last_serial: 0,
+        qh: qh.clone(),
         registry_state: RegistryState::new(&globals),
         seat_state: SeatState::new(&globals, &qh),
         output_state: OutputState::new(&globals, &qh),
@@ -267,6 +294,14 @@ impl App {
                 self.refresh();
                 self.draw();
             }
+            Msg::Password { ssid, result } => {
+                match result {
+                    Ok(password) if self.model.expanded.as_deref() == Some(ssid.as_str()) => self.model.revealed = Some((ssid, password)),
+                    Ok(_) => {}
+                    Err(text) => self.model.set_status(text, true),
+                }
+                self.draw();
+            }
             Msg::Wifi(_) | Msg::Bluetooth(_) => {}
         }
     }
@@ -380,6 +415,22 @@ impl App {
                     return self.run_command(command);
                 }
             }
+            Hit::Info(index) => {
+                let key = self.model.rows().get(index).map(|row| row.key.clone());
+                if let Some(key) = key {
+                    self.model.toggle_expanded(&key);
+                }
+            }
+            Hit::Reveal(index) => {
+                let key = self.model.rows().get(index).map(|row| row.key.clone());
+                let Some(ssid) = key else { return };
+                if self.model.revealed_for(&ssid).is_some() {
+                    self.model.revealed = None;
+                } else {
+                    self.spawn(move || Msg::Password { result: wifi::read_password(&ssid), ssid });
+                }
+            }
+            Hit::Copy(index) => self.copy_password(index),
             Hit::Button(row, button) => {
                 let command = self.model.rows().get(row).and_then(|row| row.buttons.get(button)).map(|b| b.command.clone());
                 if let Some(command) = command {
@@ -416,6 +467,18 @@ impl App {
             Some(hit) => self.activate(hit),
             None => self.draw(),
         }
+    }
+
+    fn copy_password(&mut self, index: usize) {
+        let key = self.model.rows().get(index).map(|row| row.key.clone());
+        let text = key.and_then(|key| self.model.revealed_for(&key).map(str::to_owned));
+        let (Some(text), Some(manager), Some(device)) = (text, &self.data_device_manager, &self.data_device) else {
+            return self.model.set_status("Clipboard unavailable", true);
+        };
+        let source = manager.create_copy_paste_source(&self.qh, CLIPBOARD_MIME_TYPES);
+        source.set_selection(device, self.last_serial);
+        self.clipboard = Some(Clipboard { _source: source, text });
+        self.model.set_status("Password copied to clipboard", false);
     }
 
     fn scroll(&mut self, pixels: f32) {
@@ -491,6 +554,9 @@ impl SeatHandler for App {
             let repeat = Box::new(|app: &mut App, _: &wl_keyboard::WlKeyboard, event: KeyEvent| app.on_key(event));
             self.keyboard = self.seat_state.get_keyboard_with_repeat(qh, &seat, None, self.loop_handle.clone(), repeat).ok();
         }
+        if self.data_device.is_none() {
+            self.data_device = self.data_device_manager.as_ref().map(|manager| manager.get_data_device(qh, &seat));
+        }
         if capability == Capability::Pointer && self.pointer.is_none() {
             let cursor_surface = self.compositor.create_surface(qh);
             self.pointer = self.seat_state.get_pointer_with_theme(qh, &seat, self.shm.wl_shm(), cursor_surface, ThemeSpec::System).ok();
@@ -533,7 +599,10 @@ impl PointerHandler for App {
                     self.draw();
                 }
                 PointerEventKind::Motion { .. } => self.pointer_moved(x, y),
-                PointerEventKind::Press { button: BTN_LEFT, .. } => self.pointer_pressed(x, y),
+                PointerEventKind::Press { button: BTN_LEFT, serial, .. } => {
+                    self.last_serial = serial;
+                    self.pointer_pressed(x, y);
+                }
                 PointerEventKind::Release { button: BTN_LEFT, .. } => self.pointer_released(x, y),
                 PointerEventKind::Axis { vertical, .. } => {
                     let notch = ROW_HEIGHT * SCROLL_NOTCH_ROWS;
@@ -577,3 +646,33 @@ delegate_pointer!(App);
 delegate_xdg_shell!(App);
 delegate_xdg_window!(App);
 delegate_registry!(App);
+delegate_data_device!(App);
+
+impl DataDeviceHandler for App {
+    fn enter(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &WlDataDevice, _: f64, _: f64, _: &wl_surface::WlSurface) {}
+    fn leave(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &WlDataDevice) {}
+    fn motion(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &WlDataDevice, _: f64, _: f64) {}
+    fn selection(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &WlDataDevice) {}
+    fn drop_performed(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &WlDataDevice) {}
+}
+
+impl DataOfferHandler for App {
+    fn source_actions(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &mut DragOffer, _: DndAction) {}
+    fn selected_action(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &mut DragOffer, _: DndAction) {}
+}
+
+impl DataSourceHandler for App {
+    fn accept_mime(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &WlDataSource, _: Option<String>) {}
+    fn send_request(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &WlDataSource, _: String, mut fd: WritePipe) {
+        if let Some(clipboard) = &self.clipboard {
+            let _ = fd.write_all(clipboard.text.as_bytes());
+        }
+    }
+    /// Another client took the clipboard: drop our copy of the secret.
+    fn cancelled(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &WlDataSource) {
+        self.clipboard = None;
+    }
+    fn dnd_dropped(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &WlDataSource) {}
+    fn dnd_finished(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &WlDataSource) {}
+    fn action(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &WlDataSource, _: DndAction) {}
+}

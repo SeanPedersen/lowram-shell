@@ -24,6 +24,13 @@ pub const SECTION_HEIGHT: f32 = 38.0;
 pub const PROMPT_HEIGHT: f32 = 56.0;
 pub const PROMPT_FIELD_PADDING_X: f32 = 14.0;
 
+pub const INFO_BUTTON: f32 = 28.0;
+pub const DETAIL_LINE_HEIGHT: f32 = 26.0;
+pub const DETAILS_PADDING_Y: f32 = 8.0;
+pub const DETAILS_LABEL_GAP: f32 = 16.0;
+pub const SEPARATOR_THICKNESS: f32 = 1.0;
+pub const SEPARATOR_OPACITY: f32 = 0.1;
+
 pub const BUTTON_HEIGHT: f32 = 32.0;
 pub const BUTTON_PADDING_X: f32 = 14.0;
 pub const BUTTON_GAP: f32 = 8.0;
@@ -44,6 +51,9 @@ pub const DETAIL_FONT_SCALE: f32 = 0.85;
 pub const BUTTON_FONT_SCALE: f32 = 0.95;
 pub const DETAIL_OPACITY: f32 = 0.7;
 pub const CARET_WIDTH: f32 = 1.5;
+pub const COPY_LABEL: &str = "Copy";
+pub const COPY_PADDING_X: f32 = 8.0;
+pub const PASSWORD_LABEL: &str = "Password";
 pub const PASSWORD_DOT: char = '•';
 
 pub fn window_background() -> Color {

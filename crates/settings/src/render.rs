@@ -1,6 +1,6 @@
 //! Shared render resources (fonts, icon theme) and the offscreen `--dump` mode.
 
-use crate::model::{Model, Page};
+use crate::model::{Model, Page, RowKind};
 use crate::theme::{DEFAULT_HEIGHT, DEFAULT_WIDTH, FONT_FAMILY, FONT_SIZE};
 use crate::ui::{self, Painter};
 use crate::{bluetooth, wifi};
@@ -24,8 +24,8 @@ pub fn load_icons() -> Icons {
     Icons::new(ICON_THEME_DIRS.iter().map(PathBuf::from).collect())
 }
 
-/// Renders `page` with live system state; `with_prompt` opens the password prompt on the first secured network.
-pub fn dump_png(page: Page, with_prompt: bool, path: &str) -> Result<(), String> {
+/// Renders `page` with live system state; `with_prompt` opens the password prompt on the first secured network; `expand` opens the details of the first connected row.
+pub fn dump_png(page: Page, with_prompt: bool, expand: bool, path: &str) -> Result<(), String> {
     let fonts = load_fonts()?;
     let mut icons = load_icons();
     let mut model = Model::new(page);
@@ -34,6 +34,9 @@ pub fn dump_png(page: Page, with_prompt: bool, path: &str) -> Result<(), String>
     if with_prompt {
         let secured = model.wifi.as_ref().and_then(|w| w.networks.iter().find(|n| n.secured && !n.saved));
         model.prompt = secured.map(|network| crate::model::Prompt { ssid: network.ssid.clone(), password: "hunter2".into() });
+    }
+    if expand {
+        model.expanded = model.rows().into_iter().find(|row| row.highlighted || row.kind == RowKind::Item).map(|row| row.key);
     }
     let size = (DEFAULT_WIDTH as f32, DEFAULT_HEIGHT as f32);
     let rows = model.rows();

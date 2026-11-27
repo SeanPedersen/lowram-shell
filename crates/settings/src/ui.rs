@@ -19,6 +19,9 @@ pub struct RowLayout {
     pub index: usize,
     pub area: Area,
     pub buttons: Vec<(usize, Area)>,
+    pub info: Option<Area>,
+    pub reveal: Option<Area>,
+    pub copy: Option<Area>,
     pub prompt: Option<PromptLayout>,
 }
 
@@ -68,6 +71,15 @@ impl RowLayout {
         if let Some((button, _)) = self.buttons.iter().find(|(_, area)| area.contains(x, y)) {
             return Some(Hit::Button(self.index, *button));
         }
+        if self.copy.is_some_and(|copy| copy.contains(x, y)) {
+            return Some(Hit::Copy(self.index));
+        }
+        if self.reveal.is_some_and(|reveal| reveal.contains(x, y)) {
+            return Some(Hit::Reveal(self.index));
+        }
+        if self.info.is_some_and(|info| info.contains(x, y)) {
+            return Some(Hit::Info(self.index));
+        }
         Some(Hit::Row(self.index))
     }
 }
@@ -80,16 +92,25 @@ fn button_text_size() -> f32 {
     FONT_SIZE * BUTTON_FONT_SCALE
 }
 
-fn row_height(row: &Row, prompt_open: bool) -> f32 {
-    match (&row.kind, prompt_open) {
-        (RowKind::Section, _) => SECTION_HEIGHT,
-        (RowKind::Item, false) => ROW_HEIGHT,
-        (RowKind::Item, true) => ROW_HEIGHT + PROMPT_HEIGHT,
+fn detail_lines(row: &Row) -> usize {
+    row.details.len() + usize::from(row.reveals_password)
+}
+
+fn details_height(row: &Row) -> f32 {
+    2.0 * DETAILS_PADDING_Y + detail_lines(row) as f32 * DETAIL_LINE_HEIGHT
+}
+
+fn row_height(row: &Row, expanded: bool, prompt_open: bool) -> f32 {
+    if row.kind == RowKind::Section {
+        return SECTION_HEIGHT;
     }
+    let details = if expanded { details_height(row) } else { 0.0 };
+    let prompt = if prompt_open { PROMPT_HEIGHT } else { 0.0 };
+    ROW_HEIGHT + details + prompt
 }
 
 fn layout_prompt(area: Area, fonts: &Fonts) -> PromptLayout {
-    let top = area.y + ROW_HEIGHT;
+    let top = area.y + area.h - PROMPT_HEIGHT;
     let button_y = top + (PROMPT_HEIGHT - BUTTON_HEIGHT) / 2.0 - ROW_GAP / 2.0;
     let connect_w = button_width(fonts, "Connect");
     let cancel_w = button_width(fonts, "Cancel");
@@ -101,9 +122,43 @@ fn layout_prompt(area: Area, fonts: &Fonts) -> PromptLayout {
     PromptLayout { field, connect, cancel }
 }
 
-fn layout_buttons(row: &Row, area: Area, fonts: &Fonts) -> Vec<(usize, Area)> {
+/// Clickable value part of the trailing "Password" line.
+fn reveal_area(row: &Row, area: Area, fonts: &Fonts) -> Option<Area> {
+    if !row.reveals_password {
+        return None;
+    }
+    let label_x = area.x + ROW_PADDING_X + ICON_SIZE + ICON_TEXT_GAP;
+    let label_width = detail_label_width(row, fonts);
+    let x = label_x + label_width + DETAILS_LABEL_GAP;
+    let y = area.y + ROW_HEIGHT + DETAILS_PADDING_Y + row.details.len() as f32 * DETAIL_LINE_HEIGHT;
+    Some(Area::new(x, y, area.x + area.w - ROW_PADDING_X - x, DETAIL_LINE_HEIGHT))
+}
+
+/// Once the password is shown, the line's right end becomes a "Copy" link.
+fn split_reveal(reveal: Option<Area>, revealed: bool, fonts: &Fonts) -> (Option<Area>, Option<Area>) {
+    let Some(reveal) = reveal.filter(|_| revealed) else { return (reveal, None) };
+    let copy_w = fonts.measure(Weight::Regular, FONT_SIZE * DETAIL_FONT_SCALE, COPY_LABEL) + 2.0 * COPY_PADDING_X;
+    let copy = Area::new(reveal.x + reveal.w - copy_w, reveal.y, copy_w, reveal.h);
+    (Some(Area::new(reveal.x, reveal.y, reveal.w - copy_w, reveal.h)), Some(copy))
+}
+
+fn detail_label_width(row: &Row, fonts: &Fonts) -> f32 {
+    let size = FONT_SIZE * DETAIL_FONT_SCALE;
+    let labels = row.details.iter().map(|(label, _)| label.as_str()).chain(row.reveals_password.then_some(PASSWORD_LABEL));
+    labels.map(|label| fonts.measure(Weight::Regular, size, label)).fold(0.0, f32::max)
+}
+
+fn layout_info(row: &Row, area: Area) -> Option<Area> {
+    if row.details.is_empty() {
+        return None;
+    }
+    let x = area.x + area.w - ROW_PADDING_X - INFO_BUTTON;
+    Some(Area::new(x, area.y + (ROW_HEIGHT - INFO_BUTTON) / 2.0, INFO_BUTTON, INFO_BUTTON))
+}
+
+fn layout_buttons(row: &Row, area: Area, info: Option<Area>, fonts: &Fonts) -> Vec<(usize, Area)> {
     let y = area.y + (ROW_HEIGHT - BUTTON_HEIGHT) / 2.0;
-    let mut right = area.x + area.w - ROW_PADDING_X;
+    let mut right = info.map_or(area.x + area.w - ROW_PADDING_X, |info| info.x - BUTTON_GAP);
     let mut placed: Vec<(usize, Area)> = row
         .buttons
         .iter()
@@ -146,13 +201,19 @@ pub fn layout(model: &Model, rows: &[Row], size: (f32, f32), fonts: &Fonts) -> L
     let mut placed = Vec::with_capacity(rows.len());
     for (index, row) in rows.iter().enumerate() {
         let prompt_open = row.kind == RowKind::Item && model.prompt.as_ref().is_some_and(|prompt| prompt.ssid == row.key);
-        let row_h = row_height(row, prompt_open);
+        let expanded = row.kind == RowKind::Item && model.expanded.as_deref() == Some(row.key.as_str());
+        let row_h = row_height(row, expanded, prompt_open);
         let area = Area::new(content_x, y, content_w, row_h);
         y += row_h + ROW_GAP;
+        let info = layout_info(row, area).filter(|_| row.kind == RowKind::Item);
+        let (reveal, copy) = split_reveal(expanded.then(|| reveal_area(row, area, fonts)).flatten(), model.revealed_for(&row.key).is_some(), fonts);
         placed.push(RowLayout {
             index,
             area,
-            buttons: layout_buttons(row, area, fonts),
+            buttons: layout_buttons(row, area, info, fonts),
+            info,
+            reveal,
+            copy,
             prompt: prompt_open.then(|| layout_prompt(area, fonts)),
         });
     }
@@ -288,6 +349,7 @@ fn paint_item(p: &mut Painter, model: &Model, row: &Row, placed: &RowLayout) {
     let area = placed.area;
     let card = Area::new(area.x, area.y, area.w, area.h);
     let clickable = row.primary.is_some();
+    let expanded = model.expanded.as_deref() == Some(row.key.as_str());
     let idle = if row.highlighted { control_hover() } else { control_idle() };
     let background = if clickable { shade(model, Hit::Row(placed.index), idle, control_hover()) } else { idle };
     p.shape(card, ROW_RADIUS, background);
@@ -295,23 +357,78 @@ fn paint_item(p: &mut Painter, model: &Model, row: &Row, placed: &RowLayout) {
     let center_y = area.y + ROW_HEIGHT / 2.0;
     p.icon(row.icon, area.x + ROW_PADDING_X + ICON_SIZE / 2.0, center_y, text());
     let text_x = area.x + ROW_PADDING_X + ICON_SIZE + ICON_TEXT_GAP;
-    let buttons_left = placed.buttons.first().map(|(_, button)| button.x).unwrap_or(area.x + area.w - ROW_PADDING_X);
-    let max_width = buttons_left - BUTTON_GAP - text_x;
+    let right_edge = area.x + area.w - ROW_PADDING_X;
+    let controls_left = placed.buttons.first().map(|(_, button)| button.x).or(placed.info.map(|info| info.x)).unwrap_or(right_edge);
+    let max_width = controls_left - BUTTON_GAP - text_x;
     let detail_size = FONT_SIZE * DETAIL_FONT_SCALE;
     let stack = p.fonts.line_height(Weight::Bold, FONT_SIZE) + p.fonts.line_height(Weight::Regular, detail_size);
     let top = center_y - stack / 2.0;
     let title = p.fonts.ellipsize(Weight::Bold, FONT_SIZE, &row.title, max_width);
     p.label(Weight::Bold, FONT_SIZE, text_x, top, text(), &title);
     let detail_top = top + p.fonts.line_height(Weight::Bold, FONT_SIZE);
-    p.label(Weight::Regular, detail_size, text_x, detail_top, with_alpha(text(), DETAIL_OPACITY), &row.detail);
+    let detail = p.fonts.ellipsize(Weight::Regular, detail_size, &row.detail, max_width);
+    p.label(Weight::Regular, detail_size, text_x, detail_top, with_alpha(text(), DETAIL_OPACITY), &detail);
 
     for (index, button_area) in &placed.buttons {
         let hit = Hit::Button(placed.index, *index);
         paint_button(p, model, hit, *button_area, row.buttons[*index].label, false);
     }
+    if let Some(info) = placed.info {
+        paint_info_button(p, model, Hit::Info(placed.index), info, expanded);
+    }
+    if expanded {
+        paint_details(p, model, row, placed, text_x);
+    }
     if let Some(prompt) = &placed.prompt {
         paint_prompt(p, model, prompt);
     }
+}
+
+fn paint_info_button(p: &mut Painter, model: &Model, hit: Hit, area: Area, expanded: bool) {
+    let background = if expanded { control_hover() } else { shade(model, hit, Color::TRANSPARENT, control_hover()) };
+    p.shape(area, PILL_RADIUS, background);
+    let tint = if expanded { text() } else { with_alpha(text(), DETAIL_OPACITY) };
+    let chevron = if expanded { "pan-up-symbolic" } else { "pan-down-symbolic" };
+    p.icon(chevron, area.center_x(), area.center_y(), tint);
+}
+
+/// Hairline, then dim label left and value right-aligned, one line per property.
+fn paint_details(p: &mut Painter, model: &Model, row: &Row, placed: &RowLayout, label_x: f32) {
+    let area = placed.area;
+    let separator = Area::new(area.x + ROW_PADDING_X, area.y + ROW_HEIGHT - SEPARATOR_THICKNESS, area.w - 2.0 * ROW_PADDING_X, SEPARATOR_THICKNESS);
+    p.shape(separator, 0.0, with_alpha(text(), SEPARATOR_OPACITY));
+    let size = FONT_SIZE * DETAIL_FONT_SCALE;
+    let right_edge = area.x + area.w - ROW_PADDING_X;
+    let label_width = detail_label_width(row, p.fonts);
+    let value_max = right_edge - label_x - label_width - DETAILS_LABEL_GAP;
+    let first_line_center = area.y + ROW_HEIGHT + DETAILS_PADDING_Y + DETAIL_LINE_HEIGHT / 2.0;
+    for (line, (label, value)) in row.details.iter().enumerate() {
+        let center_y = first_line_center + line as f32 * DETAIL_LINE_HEIGHT;
+        p.centered_label(Weight::Regular, size, label_x, center_y, with_alpha(text(), DETAIL_OPACITY), label);
+        let shown = p.fonts.ellipsize(Weight::Regular, size, value, value_max);
+        let value_x = right_edge - p.fonts.measure(Weight::Regular, size, &shown);
+        p.centered_label(Weight::Regular, size, value_x, center_y, text(), &shown);
+    }
+    paint_password_line(p, model, row, placed, label_x, size);
+}
+
+/// "Show" link while hidden; the key in clear text plus a "Copy" link once revealed
+/// (clicking the key hides it again).
+fn paint_password_line(p: &mut Painter, model: &Model, row: &Row, placed: &RowLayout, label_x: f32, size: f32) {
+    let Some(reveal) = placed.reveal else { return };
+    let center_y = reveal.center_y();
+    p.centered_label(Weight::Regular, size, label_x, center_y, with_alpha(text(), DETAIL_OPACITY), PASSWORD_LABEL);
+    let link_color = |hit: Hit| if model.hover == Some(hit) { accent_hover() } else { accent() };
+    let (value, color) = match model.revealed_for(&row.key) {
+        Some(password) => (password, text()),
+        None => ("Show", link_color(Hit::Reveal(placed.index))),
+    };
+    let shown = p.fonts.ellipsize(Weight::Regular, size, value, reveal.w);
+    let value_x = reveal.x + reveal.w - p.fonts.measure(Weight::Regular, size, &shown);
+    p.centered_label(Weight::Regular, size, value_x, center_y, color, &shown);
+    let Some(copy) = placed.copy else { return };
+    let label_x = copy.x + COPY_PADDING_X;
+    p.centered_label(Weight::Regular, size, label_x, center_y, link_color(Hit::Copy(placed.index)), COPY_LABEL);
 }
 
 fn paint_section(p: &mut Painter, row: &Row, placed: &RowLayout) {
