@@ -414,7 +414,7 @@ impl App {
 
     fn activate(&mut self, target: Target, button: u32) {
         match (target, button) {
-            (Target::Power, BTN_LEFT) => launch::launch(POWER_MENU_COMMAND),
+            (Target::Power, BTN_LEFT) => launch::launch(&launch::sibling_binary(POWER_MENU_COMMAND)),
             (Target::Clock, BTN_LEFT) => self.toggle_calendar(),
             (Target::Tray(index), button) => self.activate_tray(index, button),
             _ => {}

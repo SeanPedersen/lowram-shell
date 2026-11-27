@@ -36,13 +36,15 @@ use smithay_client_toolkit::{
     shm::{Shm, ShmHandler, slot::SlotPool},
 };
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use wayland_client::{
     Connection, QueueHandle,
     globals::registry_queue_init,
     protocol::{wl_keyboard, wl_output, wl_pointer, wl_seat, wl_shm, wl_surface},
 };
 
+/// Focus changes right after opening (e.g. a dropdown terminal hiding itself) must not dismiss the menu.
+const FOCUS_LOSS_GRACE: Duration = Duration::from_millis(400);
 const REFRESH_DELAY: Duration = Duration::from_millis(500);
 const VOLUME_POLL_INTERVAL: Duration = Duration::from_millis(300);
 const SNAPSHOT_POLL_INTERVAL: Duration = Duration::from_secs(2);
@@ -69,6 +71,7 @@ struct Window {
     pixmap: Pixmap,
     configured: bool,
     had_keyboard_focus: bool,
+    shown_at: Instant,
 }
 
 struct App {
@@ -210,7 +213,7 @@ impl App {
         ) else {
             return;
         };
-        self.window = Some(Window { layer, pool, pixmap, configured: false, had_keyboard_focus: false });
+        self.window = Some(Window { layer, pool, pixmap, configured: false, had_keyboard_focus: false, shown_at: Instant::now() });
         self.visibility_generation += 1;
         self.refresh();
         self.start_polling(self.visibility_generation);
@@ -336,7 +339,7 @@ impl App {
         let buffer_bytes = (width * height) as usize * BYTES_PER_PIXEL * (self.scale * self.scale) as usize;
         let pool = SlotPool::new(buffer_bytes * POOL_BUFFER_COUNT, &self.shm).ok()?;
         let pixmap = Pixmap::new(width * self.scale as u32, height * self.scale as u32)?;
-        Some(Window { layer, pool, pixmap, configured: false, had_keyboard_focus: false })
+        Some(Window { layer, pool, pixmap, configured: false, had_keyboard_focus: false, shown_at: Instant::now() })
     }
 
     fn hide_osd(&mut self) {
@@ -543,7 +546,7 @@ impl KeyboardHandler for App {
         }
     }
     fn leave(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_keyboard::WlKeyboard, _: &wl_surface::WlSurface, _: u32) {
-        if self.window.as_ref().is_some_and(|w| w.had_keyboard_focus) {
+        if self.window.as_ref().is_some_and(|w| w.had_keyboard_focus && w.shown_at.elapsed() > FOCUS_LOSS_GRACE) {
             self.hide();
         }
     }

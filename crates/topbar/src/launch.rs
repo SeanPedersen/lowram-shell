@@ -19,3 +19,13 @@ pub fn launch(command: &str) {
         });
     }
 }
+
+/// Path of a sibling binary installed next to the running executable, falling back to the bare
+/// name (PATH lookup). Session autostart often lacks `~/.local/bin` in PATH.
+pub fn sibling_binary(name: &str) -> String {
+    std::env::current_exe()
+        .ok()
+        .and_then(|exe| exe.parent().map(|dir| dir.join(name)))
+        .filter(|path| path.is_file())
+        .map_or_else(|| name.to_owned(), |path| path.to_string_lossy().into_owned())
+}

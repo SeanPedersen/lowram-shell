@@ -260,9 +260,9 @@ pub fn available_power_actions() -> Vec<PowerAction> {
     };
     let mut actions = vec![
         action("Suspend", "weather-clear-night-symbolic", &["systemctl", "suspend"], false),
+        action("Log Out", "system-log-out-symbolic", &["labwc", "--exit"], true),
         action("Restart", "system-reboot-symbolic", &["systemctl", "reboot"], true),
         action("Power Off", "system-shutdown-symbolic", &["systemctl", "poweroff"], true),
-        action("Log Out", "system-log-out-symbolic", &["labwc", "--exit"], true),
     ];
     if let Some(locker) = SCREEN_LOCKERS.into_iter().find(|name| command_exists(name)) {
         actions.insert(0, action("Lock", "system-lock-screen-symbolic", &[locker], false));
@@ -272,7 +272,17 @@ pub fn available_power_actions() -> Vec<PowerAction> {
 
 /// Launches the settings window (Wi-Fi, Bluetooth).
 pub fn open_settings() {
-    fire(&[SETTINGS_PROGRAM]);
+    fire(&[&sibling_binary(SETTINGS_PROGRAM)]);
+}
+
+/// Path of a binary installed next to the running executable, else the bare name (PATH lookup).
+/// Session autostart often lacks `~/.local/bin` in PATH.
+fn sibling_binary(name: &str) -> String {
+    std::env::current_exe()
+        .ok()
+        .and_then(|exe| exe.parent().map(|dir| dir.join(name)))
+        .filter(|path| path.is_file())
+        .map_or_else(|| name.to_owned(), |path| path.to_string_lossy().into_owned())
 }
 
 pub fn run_power_action(action: &PowerAction) {
