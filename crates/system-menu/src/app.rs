@@ -425,6 +425,10 @@ impl App {
                 backends::set_power_profile(backends::next_power_profile(&s.profile, &s.profiles));
                 self.refresh_soon();
             }
+            (Hit::Settings, _) => {
+                backends::open_settings();
+                return self.hide();
+            }
             (Hit::Action(index), _) => return self.activate_action(index),
             (Hit::Cancel, _) => self.model.confirming = None,
             (Hit::Confirm, _) => {

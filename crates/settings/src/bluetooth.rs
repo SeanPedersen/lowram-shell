@@ -1,0 +1,142 @@
+//! Bluetooth backend over bluetoothctl: pure parsers plus thin command wrappers.
+
+use crate::cmd::{self, CONNECT_TIMEOUT, QUICK_TIMEOUT};
+
+const BLUETOOTHCTL: &str = "bluetoothctl";
+pub const SCAN_SECONDS: &str = "15";
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Device {
+    pub address: String,
+    pub name: String,
+    pub paired: bool,
+    pub connected: bool,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct BluetoothState {
+    pub powered: bool,
+    pub devices: Vec<Device>,
+}
+
+impl Device {
+    /// Guesses the icon from the name; avoids one `info` spawn per device.
+    pub fn icon(&self) -> &'static str {
+        let name = self.name.to_lowercase();
+        let has = |words: &[&str]| words.iter().any(|word| name.contains(word));
+        match () {
+            _ if has(&["headset", "buds", "airpods", "wh-", "tg-"]) => "audio-headset-symbolic",
+            _ if has(&["headphone"]) => "audio-headphones-symbolic",
+            _ if has(&["speaker", "soundbar", "boom", "jbl"]) => "audio-speakers-symbolic",
+            _ if has(&["keyboard"]) => "input-keyboard-symbolic",
+            _ if has(&["mouse", "mx master", "trackpad"]) => "input-mouse-symbolic",
+            _ if has(&["controller", "gamepad", "dualsense", "xbox"]) => "input-gaming-symbolic",
+            _ if has(&["phone", "pixel", "galaxy"]) => "phone-symbolic",
+            _ => "bluetooth-active-symbolic",
+        }
+    }
+}
+
+/// Input: `Device AA:BB:.. Name` lines.
+pub fn parse_devices(output: &str) -> Vec<(String, String)> {
+    output
+        .lines()
+        .filter_map(|line| line.strip_prefix("Device "))
+        .filter_map(|rest| rest.split_once(' '))
+        .map(|(address, name)| (address.to_owned(), name.trim().to_owned()))
+        .collect()
+}
+
+pub fn parse_powered(show_output: &str) -> bool {
+    show_output.lines().any(|line| line.trim() == "Powered: yes")
+}
+
+/// Combines the three listings; paired devices first, then by name.
+pub fn merge(all: &str, paired: &str, connected: &str) -> Vec<Device> {
+    let paired = parse_devices(paired);
+    let connected = parse_devices(connected);
+    let mut devices: Vec<Device> = parse_devices(all)
+        .into_iter()
+        .filter(|(address, name)| name != address && !name.replace('-', ":").eq_ignore_ascii_case(address))
+        .map(|(address, name)| Device {
+            paired: paired.iter().any(|(a, _)| *a == address),
+            connected: connected.iter().any(|(a, _)| *a == address),
+            address,
+            name,
+        })
+        .collect();
+    devices.sort_by(|a, b| {
+        b.connected.cmp(&a.connected).then(b.paired.cmp(&a.paired)).then(a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+    });
+    devices
+}
+
+pub fn read_state() -> BluetoothState {
+    let powered = parse_powered(&cmd::read(BLUETOOTHCTL, &["show"]));
+    if !powered {
+        return BluetoothState { powered, devices: Vec::new() };
+    }
+    let all = cmd::read(BLUETOOTHCTL, &["devices"]);
+    let paired = cmd::read(BLUETOOTHCTL, &["devices", "Paired"]);
+    let connected = cmd::read(BLUETOOTHCTL, &["devices", "Connected"]);
+    BluetoothState { powered, devices: merge(&all, &paired, &connected) }
+}
+
+pub fn set_powered(powered: bool) {
+    cmd::run(BLUETOOTHCTL, &["power", if powered { "on" } else { "off" }], None, QUICK_TIMEOUT);
+}
+
+/// Blocks for the scan duration; run on a worker thread.
+pub fn scan() {
+    let timeout = std::time::Duration::from_secs(SCAN_SECONDS.parse().unwrap_or(15) + 2);
+    cmd::run(BLUETOOTHCTL, &["--timeout", SCAN_SECONDS, "scan", "on"], None, timeout);
+}
+
+fn outcome(output: cmd::Output) -> Result<(), String> {
+    let failed = !output.success || output.text.contains("Failed to");
+    if !failed {
+        return Ok(());
+    }
+    let reason = output.text.lines().find(|line| line.contains("Failed") || line.contains("rror"));
+    Err(reason.unwrap_or("Failed").trim().to_owned())
+}
+
+pub fn connect(address: &str) -> Result<(), String> {
+    outcome(cmd::run(BLUETOOTHCTL, &["connect", address], None, CONNECT_TIMEOUT))
+}
+
+pub fn disconnect(address: &str) -> Result<(), String> {
+    outcome(cmd::run(BLUETOOTHCTL, &["disconnect", address], None, QUICK_TIMEOUT))
+}
+
+/// Pairs, trusts (so it reconnects automatically) and connects.
+pub fn pair(address: &str) -> Result<(), String> {
+    outcome(cmd::run(BLUETOOTHCTL, &["pair", address], None, CONNECT_TIMEOUT))?;
+    cmd::run(BLUETOOTHCTL, &["trust", address], None, QUICK_TIMEOUT);
+    connect(address)
+}
+
+pub fn remove(address: &str) -> Result<(), String> {
+    outcome(cmd::run(BLUETOOTHCTL, &["remove", address], None, QUICK_TIMEOUT))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn merges_listings_and_hides_unnamed_devices() {
+        let all = "Device AA:AA:AA:AA:AA:01 Zed\nDevice AA:AA:AA:AA:AA:02 Alpha\nDevice AA-AA-AA-AA-AA-03 AA-AA-AA-AA-AA-03\n";
+        let paired = "Device AA:AA:AA:AA:AA:01 Zed\n";
+        let devices = merge(all, paired, "Device AA:AA:AA:AA:AA:01 Zed\n");
+        let names: Vec<_> = devices.iter().map(|d| d.name.as_str()).collect();
+        assert_eq!(names, ["Zed", "Alpha"]);
+        assert!(devices[0].connected && devices[0].paired && !devices[1].paired);
+    }
+
+    #[test]
+    fn reads_power_state() {
+        assert!(parse_powered("Controller X\n\tPowered: yes\n"));
+        assert!(!parse_powered("Controller X\n\tPowered: no\n"));
+    }
+}

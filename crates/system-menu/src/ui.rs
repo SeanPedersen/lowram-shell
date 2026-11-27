@@ -13,6 +13,7 @@ pub enum Hit {
     Wifi,
     Bluetooth,
     Profile,
+    Settings,
     Action(usize),
     Cancel,
     Confirm,
@@ -110,7 +111,7 @@ pub fn layout(model: &Model, fonts: &Fonts) -> Layout {
     let power_row = Area::new(inset, y, content_w, ROUND_BUTTON);
     let mut hits: Vec<Hit> = match model.confirming {
         Some(_) => vec![Hit::Cancel, Hit::Confirm],
-        None => (0..model.actions.len()).map(Hit::Action).collect(),
+        None => std::iter::once(Hit::Settings).chain((0..model.actions.len()).map(Hit::Action)).collect(),
     };
     let mut buttons = Vec::with_capacity(hits.len());
     let mut right = inset + content_w;
@@ -265,6 +266,7 @@ fn paint_power_row(p: &mut Painter, model: &Model, layout: &Layout) {
     }
     for &(hit, area) in &layout.buttons {
         match hit {
+            Hit::Settings => paint_round_button(p, model, hit, area, "applications-system-symbolic", false),
             Hit::Action(index) => paint_round_button(p, model, hit, area, model.actions[index].icon, false),
             Hit::Cancel => paint_round_button(p, model, hit, area, "window-close-symbolic", false),
             Hit::Confirm => {

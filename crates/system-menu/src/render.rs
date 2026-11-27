@@ -7,7 +7,8 @@ use crate::backends;
 use gfx::{Fonts, Icons, Pixmap};
 use std::path::PathBuf;
 
-const ICON_THEME_DIRS: [&str; 4] = [
+const ICON_THEME_DIRS: [&str; 5] = [
+    "/usr/share/icons/Adwaita/symbolic/categories",
     "/usr/share/icons/Adwaita/symbolic/status",
     "/usr/share/icons/Adwaita/symbolic/devices",
     "/usr/share/icons/Adwaita/symbolic/actions",

@@ -1,0 +1,579 @@
+//! Wayland side: xdg-toplevel window, input, shm buffer and the calloop event loop.
+//! Backend calls run on short-lived threads and report back through a channel.
+//! The process exits when the window closes, so nothing stays resident.
+
+use crate::bluetooth::{self, BluetoothState};
+use crate::model::{Command, Hit, Model, Page, Prompt};
+use crate::render;
+use crate::theme::{DEFAULT_HEIGHT, DEFAULT_WIDTH, MIN_HEIGHT, MIN_WIDTH, ROW_HEIGHT};
+use crate::ui::{self, Layout, Painter};
+use crate::wifi::{self, WifiState};
+use gfx::{Fonts, Icons, Pixmap};
+use smithay_client_toolkit::{
+    compositor::{CompositorHandler, CompositorState},
+    delegate_compositor, delegate_keyboard, delegate_output, delegate_pointer, delegate_registry,
+    delegate_seat, delegate_shm, delegate_xdg_shell, delegate_xdg_window,
+    output::{OutputHandler, OutputState},
+    reexports::{
+        calloop::{
+            EventLoop, LoopHandle,
+            channel::{self, Event as ChannelEvent, Sender},
+            timer::{TimeoutAction, Timer},
+        },
+        calloop_wayland_source::WaylandSource,
+    },
+    registry::{ProvidesRegistryState, RegistryState},
+    registry_handlers,
+    seat::{
+        Capability, SeatHandler, SeatState,
+        keyboard::{KeyEvent, KeyboardHandler, Keysym, Modifiers, RawModifiers},
+        pointer::{BTN_LEFT, CursorIcon, PointerEvent, PointerEventKind, PointerHandler, ThemeSpec, ThemedPointer},
+    },
+    shell::{
+        WaylandSurface,
+        xdg::{
+            XdgShell,
+            window::{Window, WindowConfigure, WindowDecorations, WindowHandler},
+        },
+    },
+    shm::{Shm, ShmHandler, slot::SlotPool},
+};
+use std::num::NonZeroU32;
+use std::thread;
+use std::time::Duration;
+use wayland_client::{
+    Connection, QueueHandle,
+    globals::registry_queue_init,
+    protocol::{wl_keyboard, wl_output, wl_pointer, wl_seat, wl_shm, wl_surface},
+};
+
+const POLL_INTERVAL: Duration = Duration::from_secs(2);
+const REFRESH_DELAY: Duration = Duration::from_millis(600);
+const POOL_BUFFER_COUNT: usize = 2;
+const SCROLL_NOTCH_ROWS: f32 = 0.75;
+const APP_ID: &str = "lowram-settings";
+
+enum Msg {
+    Wifi(WifiState),
+    Bluetooth(BluetoothState),
+    Finished { result: Result<String, String>, refresh: Page },
+    ScanFinished(Page),
+}
+
+struct Surface {
+    window: Window,
+    pool: SlotPool,
+    pixmap: Pixmap,
+    size: (u32, u32),
+    configured: bool,
+}
+
+struct App {
+    registry_state: RegistryState,
+    seat_state: SeatState,
+    output_state: OutputState,
+    compositor: CompositorState,
+    shm: Shm,
+    loop_handle: LoopHandle<'static, App>,
+    messages: Sender<Msg>,
+    fonts: Fonts,
+    icons: Icons,
+    model: Model,
+    keyboard: Option<wl_keyboard::WlKeyboard>,
+    pointer: Option<ThemedPointer>,
+    surface: Surface,
+    scale: i32,
+    exit: bool,
+}
+
+pub fn run(page: Page) -> Result<(), String> {
+    let connection = Connection::connect_to_env().map_err(|e| e.to_string())?;
+    let (globals, event_queue) = registry_queue_init(&connection).map_err(|e| e.to_string())?;
+    let qh = event_queue.handle();
+    let mut event_loop: EventLoop<App> = EventLoop::try_new().map_err(|e| e.to_string())?;
+    let loop_handle = event_loop.handle();
+    WaylandSource::new(connection.clone(), event_queue).insert(loop_handle.clone()).map_err(|e| e.to_string())?;
+
+    let (messages, receiver) = channel::channel::<Msg>();
+    loop_handle
+        .insert_source(receiver, |event, _, app| {
+            if let ChannelEvent::Msg(message) = event {
+                app.on_message(message);
+            }
+        })
+        .map_err(|e| e.to_string())?;
+
+    let compositor = CompositorState::bind(&globals, &qh).map_err(|e| e.to_string())?;
+    let xdg_shell = XdgShell::bind(&globals, &qh).map_err(|_| "compositor lacks xdg-shell".to_owned())?;
+    let shm = Shm::bind(&globals, &qh).map_err(|e| e.to_string())?;
+    let wl_surface = compositor.create_surface(&qh);
+    let window = xdg_shell.create_window(wl_surface, WindowDecorations::RequestServer, &qh);
+    window.set_title("Settings");
+    window.set_app_id(APP_ID);
+    window.set_min_size(Some((MIN_WIDTH, MIN_HEIGHT)));
+    window.commit();
+    let size = (DEFAULT_WIDTH, DEFAULT_HEIGHT);
+    let surface = Surface {
+        window,
+        pool: SlotPool::new(1, &shm).map_err(|e| e.to_string())?,
+        pixmap: Pixmap::new(size.0, size.1).ok_or("pixmap size")?,
+        size,
+        configured: false,
+    };
+
+    let mut app = App {
+        registry_state: RegistryState::new(&globals),
+        seat_state: SeatState::new(&globals, &qh),
+        output_state: OutputState::new(&globals, &qh),
+        compositor,
+        shm,
+        loop_handle,
+        messages,
+        fonts: render::load_fonts()?,
+        icons: render::load_icons(),
+        model: Model::new(page),
+        keyboard: None,
+        pointer: None,
+        surface,
+        scale: 1,
+        exit: false,
+    };
+    app.on_page_opened();
+    app.start_polling();
+    while !app.exit {
+        event_loop.dispatch(None, &mut app).map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
+/// Copies the pixmap (RGBA) into a fresh shm buffer (BGRA) and commits it.
+fn present(surface: &mut Surface, scale: i32) {
+    let (width, height) = (surface.pixmap.width() as i32, surface.pixmap.height() as i32);
+    let Ok((buffer, canvas)) = surface.pool.create_buffer(width, height, width * 4, wl_shm::Format::Argb8888) else {
+        return;
+    };
+    for (dst, src) in canvas.chunks_exact_mut(4).zip(surface.pixmap.data().chunks_exact(4)) {
+        dst.copy_from_slice(&[src[2], src[1], src[0], src[3]]);
+    }
+    let wl_surface = surface.window.wl_surface();
+    wl_surface.set_buffer_scale(scale);
+    wl_surface.damage_buffer(0, 0, width, height);
+    let _ = buffer.attach_to(wl_surface);
+    surface.window.commit();
+}
+
+/// Layout with the scroll offset clamped to the content (content may have shrunk).
+fn current_layout(model: &mut Model, size: (u32, u32), fonts: &Fonts) -> (Vec<crate::model::Row>, Layout) {
+    let rows = model.rows();
+    let size = (size.0 as f32, size.1 as f32);
+    let layout = ui::layout(model, &rows, size, fonts);
+    let slot = model.page.index();
+    if model.scroll[slot] <= layout.max_scroll {
+        return (rows, layout);
+    }
+    model.scroll[slot] = layout.max_scroll;
+    let layout = ui::layout(model, &rows, size, fonts);
+    (rows, layout)
+}
+
+impl App {
+    fn layout(&mut self) -> (Vec<crate::model::Row>, Layout) {
+        current_layout(&mut self.model, self.surface.size, &self.fonts)
+    }
+
+    fn draw(&mut self) {
+        if !self.surface.configured {
+            return;
+        }
+        let (rows, layout) = self.layout();
+        let mut painter = Painter { pixmap: &mut self.surface.pixmap, fonts: &self.fonts, icons: &mut self.icons, scale: self.scale as f32 };
+        ui::paint(&mut painter, &self.model, &rows, &layout);
+        present(&mut self.surface, self.scale);
+    }
+
+    fn resize(&mut self, size: (u32, u32)) {
+        let scale = self.scale as u32;
+        let Some(pixmap) = Pixmap::new(size.0 * scale, size.1 * scale) else { return };
+        let buffer_bytes = pixmap.data().len();
+        if let Ok(pool) = SlotPool::new(buffer_bytes * POOL_BUFFER_COUNT, &self.shm) {
+            self.surface.pool = pool;
+        }
+        self.surface.pixmap = pixmap;
+        self.surface.size = size;
+    }
+
+    fn spawn(&self, work: impl FnOnce() -> Msg + Send + 'static) {
+        let messages = self.messages.clone();
+        thread::spawn(move || {
+            let _ = messages.send(work());
+        });
+    }
+
+    fn refresh(&self) {
+        match self.model.page {
+            Page::Wifi => self.spawn(|| Msg::Wifi(wifi::read_state())),
+            Page::Bluetooth => self.spawn(|| Msg::Bluetooth(bluetooth::read_state())),
+        }
+    }
+
+    fn refresh_soon(&self) {
+        let _ = self.loop_handle.insert_source(Timer::from_duration(REFRESH_DELAY), |_, _, app| {
+            app.refresh();
+            TimeoutAction::Drop
+        });
+    }
+
+    /// Only the visible page is polled; external changes (other tools, signal drift) show up here.
+    fn start_polling(&self) {
+        let _ = self.loop_handle.insert_source(Timer::from_duration(POLL_INTERVAL), |_, _, app| {
+            app.refresh();
+            TimeoutAction::ToDuration(POLL_INTERVAL)
+        });
+    }
+
+    fn on_page_opened(&mut self) {
+        self.refresh();
+        self.start_scan();
+    }
+
+    fn start_scan(&mut self) {
+        let page = self.model.page;
+        if self.model.scanning[page.index()] || !self.model.radio_enabled() && self.model.page_loaded() {
+            return;
+        }
+        self.model.scanning[page.index()] = true;
+        self.spawn(move || {
+            match page {
+                Page::Wifi => wifi::rescan(),
+                Page::Bluetooth => bluetooth::scan(),
+            }
+            Msg::ScanFinished(page)
+        });
+    }
+
+    fn on_message(&mut self, message: Msg) {
+        match message {
+            Msg::Wifi(state) if self.model.wifi.as_ref() != Some(&state) => {
+                self.model.wifi = Some(state);
+                self.draw();
+            }
+            Msg::Bluetooth(state) if self.model.bluetooth.as_ref() != Some(&state) => {
+                self.model.bluetooth = Some(state);
+                self.draw();
+            }
+            Msg::Finished { result, refresh } => self.on_finished(result, refresh),
+            Msg::ScanFinished(page) => {
+                self.model.scanning[page.index()] = false;
+                self.refresh();
+                self.draw();
+            }
+            Msg::Wifi(_) | Msg::Bluetooth(_) => {}
+        }
+    }
+
+    fn on_finished(&mut self, result: Result<String, String>, refresh: Page) {
+        match result {
+            Ok(text) => {
+                self.model.prompt = None;
+                self.model.set_status(text, false);
+            }
+            Err(text) => self.model.set_status(text, true),
+        }
+        if refresh == self.model.page {
+            self.refresh();
+        }
+        self.draw();
+    }
+
+    fn run_command(&mut self, command: Command) {
+        match command {
+            Command::WifiPrompt(ssid) => {
+                self.model.prompt = Some(Prompt { ssid, password: String::new() });
+                self.model.status = None;
+            }
+            Command::WifiConnect(ssid) => self.connect_wifi(&ssid, None),
+            Command::WifiDisconnect(ssid) => {
+                self.finish_later(Page::Wifi, format!("Disconnected from {ssid}"), move || wifi::disconnect(&ssid));
+            }
+            Command::WifiForget(ssid) => {
+                self.finish_later(Page::Wifi, format!("Forgot {ssid}"), move || wifi::forget(&ssid));
+            }
+            Command::BluetoothConnect(address) => {
+                let name = self.device_name(&address);
+                self.model.set_status(format!("Connecting to {name}…"), false);
+                self.finish_later(Page::Bluetooth, format!("Connected to {name}"), move || bluetooth::connect(&address));
+            }
+            Command::BluetoothDisconnect(address) => {
+                let name = self.device_name(&address);
+                self.finish_later(Page::Bluetooth, format!("Disconnected from {name}"), move || bluetooth::disconnect(&address));
+            }
+            Command::BluetoothPair(address) => {
+                let name = self.device_name(&address);
+                self.model.set_status(format!("Pairing with {name}…"), false);
+                self.finish_later(Page::Bluetooth, format!("Paired with {name}"), move || bluetooth::pair(&address));
+            }
+            Command::BluetoothRemove(address) => {
+                let name = self.device_name(&address);
+                self.finish_later(Page::Bluetooth, format!("Removed {name}"), move || bluetooth::remove(&address));
+            }
+        }
+        self.draw();
+    }
+
+    fn device_name(&self, address: &str) -> String {
+        let devices = self.model.bluetooth.as_ref().map(|state| state.devices.as_slice()).unwrap_or_default();
+        devices.iter().find(|device| device.address == address).map_or_else(|| address.to_owned(), |device| device.name.clone())
+    }
+
+    fn finish_later(&self, refresh: Page, success: String, work: impl FnOnce() -> Result<(), String> + Send + 'static) {
+        self.spawn(move || Msg::Finished { result: work().map(|()| success), refresh });
+    }
+
+    fn connect_wifi(&mut self, ssid: &str, password: Option<String>) {
+        let network = self.model.wifi.as_ref().and_then(|wifi| wifi.networks.iter().find(|n| n.ssid == ssid)).cloned();
+        let Some(network) = network else { return };
+        self.model.set_status(format!("Connecting to {ssid}…"), false);
+        let success = format!("Connected to {ssid}");
+        self.finish_later(Page::Wifi, success, move || wifi::connect(&network, password.as_deref()));
+    }
+
+    fn submit_prompt(&mut self) {
+        let Some(prompt) = self.model.prompt.clone().filter(|prompt| !prompt.password.is_empty()) else { return };
+        self.connect_wifi(&prompt.ssid, Some(prompt.password));
+        self.draw();
+    }
+
+    fn toggle_radio(&mut self) {
+        let enable = !self.model.radio_enabled();
+        match self.model.page {
+            Page::Wifi => {
+                self.model.wifi = Some(WifiState { enabled: enable, networks: Vec::new() });
+                self.spawn(move || {
+                    wifi::set_enabled(enable);
+                    Msg::ScanFinished(Page::Wifi)
+                });
+            }
+            Page::Bluetooth => {
+                self.model.bluetooth = Some(BluetoothState { powered: enable, devices: Vec::new() });
+                self.spawn(move || {
+                    bluetooth::set_powered(enable);
+                    Msg::ScanFinished(Page::Bluetooth)
+                });
+            }
+        }
+        self.model.prompt = None;
+        self.refresh_soon();
+    }
+
+    fn activate(&mut self, hit: Hit) {
+        match hit {
+            Hit::Page(page) if page != self.model.page => {
+                self.model.switch_page(page);
+                self.on_page_opened();
+            }
+            Hit::Page(_) | Hit::PromptField => {}
+            Hit::Toggle => self.toggle_radio(),
+            Hit::Scan => self.start_scan(),
+            Hit::Row(index) => {
+                let primary = self.model.rows().get(index).and_then(|row| row.primary.clone());
+                if let Some(command) = primary {
+                    return self.run_command(command);
+                }
+            }
+            Hit::Button(row, button) => {
+                let command = self.model.rows().get(row).and_then(|row| row.buttons.get(button)).map(|b| b.command.clone());
+                if let Some(command) = command {
+                    return self.run_command(command);
+                }
+            }
+            Hit::PromptConnect => return self.submit_prompt(),
+            Hit::PromptCancel => self.model.prompt = None,
+        }
+        self.draw();
+    }
+
+    fn pointer_moved(&mut self, x: f32, y: f32) {
+        let (_, layout) = self.layout();
+        let hover = layout.hit_test(x, y);
+        if hover == self.model.hover {
+            return;
+        }
+        self.model.hover = hover;
+        self.draw();
+    }
+
+    fn pointer_pressed(&mut self, x: f32, y: f32) {
+        let (_, layout) = self.layout();
+        self.model.pressed = layout.hit_test(x, y);
+        self.draw();
+    }
+
+    fn pointer_released(&mut self, x: f32, y: f32) {
+        let (_, layout) = self.layout();
+        let hit = layout.hit_test(x, y);
+        let pressed = self.model.pressed.take();
+        match hit.filter(|hit| Some(*hit) == pressed) {
+            Some(hit) => self.activate(hit),
+            None => self.draw(),
+        }
+    }
+
+    fn scroll(&mut self, pixels: f32) {
+        let (_, layout) = self.layout();
+        let slot = self.model.page.index();
+        let target = (self.model.scroll[slot] + pixels).clamp(0.0, layout.max_scroll);
+        if target == self.model.scroll[slot] {
+            return;
+        }
+        self.model.scroll[slot] = target;
+        self.draw();
+    }
+
+    fn on_key(&mut self, event: KeyEvent) {
+        let Some(prompt) = self.model.prompt.as_mut() else {
+            if event.keysym == Keysym::Escape {
+                self.exit = true;
+            }
+            return;
+        };
+        match event.keysym {
+            Keysym::Escape => self.model.prompt = None,
+            Keysym::Return | Keysym::KP_Enter => return self.submit_prompt(),
+            Keysym::BackSpace => prompt.backspace(),
+            _ => match event.utf8 {
+                Some(text) => prompt.insert(&text),
+                None => return,
+            },
+        }
+        self.draw();
+    }
+}
+
+impl CompositorHandler for App {
+    fn scale_factor_changed(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_surface::WlSurface, factor: i32) {
+        if factor == self.scale {
+            return;
+        }
+        self.scale = factor;
+        self.icons.clear();
+        self.resize(self.surface.size);
+        self.draw();
+    }
+    fn transform_changed(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_surface::WlSurface, _: wl_output::Transform) {}
+    fn frame(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_surface::WlSurface, _: u32) {}
+    fn surface_enter(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_surface::WlSurface, _: &wl_output::WlOutput) {}
+    fn surface_leave(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_surface::WlSurface, _: &wl_output::WlOutput) {}
+}
+
+impl WindowHandler for App {
+    fn request_close(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &Window) {
+        self.exit = true;
+    }
+
+    fn configure(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &Window, configure: WindowConfigure, _: u32) {
+        let pick = |suggested: Option<NonZeroU32>, current: u32| suggested.map_or(current, NonZeroU32::get);
+        let size = (pick(configure.new_size.0, self.surface.size.0), pick(configure.new_size.1, self.surface.size.1));
+        if size != self.surface.size || !self.surface.configured {
+            self.resize(size);
+        }
+        self.surface.configured = true;
+        self.draw();
+    }
+}
+
+impl SeatHandler for App {
+    fn seat_state(&mut self) -> &mut SeatState {
+        &mut self.seat_state
+    }
+    fn new_seat(&mut self, _: &Connection, _: &QueueHandle<Self>, _: wl_seat::WlSeat) {}
+    fn new_capability(&mut self, _: &Connection, qh: &QueueHandle<Self>, seat: wl_seat::WlSeat, capability: Capability) {
+        if capability == Capability::Keyboard && self.keyboard.is_none() {
+            let repeat = Box::new(|app: &mut App, _: &wl_keyboard::WlKeyboard, event: KeyEvent| app.on_key(event));
+            self.keyboard = self.seat_state.get_keyboard_with_repeat(qh, &seat, None, self.loop_handle.clone(), repeat).ok();
+        }
+        if capability == Capability::Pointer && self.pointer.is_none() {
+            let cursor_surface = self.compositor.create_surface(qh);
+            self.pointer = self.seat_state.get_pointer_with_theme(qh, &seat, self.shm.wl_shm(), cursor_surface, ThemeSpec::System).ok();
+        }
+    }
+    fn remove_capability(&mut self, _: &Connection, _: &QueueHandle<Self>, _: wl_seat::WlSeat, capability: Capability) {
+        match capability {
+            Capability::Keyboard => self.keyboard = None,
+            Capability::Pointer => self.pointer = None,
+            _ => {}
+        }
+    }
+    fn remove_seat(&mut self, _: &Connection, _: &QueueHandle<Self>, _: wl_seat::WlSeat) {}
+}
+
+impl KeyboardHandler for App {
+    fn enter(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_keyboard::WlKeyboard, _: &wl_surface::WlSurface, _: u32, _: &[u32], _: &[Keysym]) {}
+    fn leave(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_keyboard::WlKeyboard, _: &wl_surface::WlSurface, _: u32) {}
+    fn press_key(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_keyboard::WlKeyboard, _: u32, event: KeyEvent) {
+        self.on_key(event);
+    }
+    fn release_key(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_keyboard::WlKeyboard, _: u32, _: KeyEvent) {}
+    fn update_modifiers(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_keyboard::WlKeyboard, _: u32, _: Modifiers, _: RawModifiers, _: u32) {}
+    fn repeat_key(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_keyboard::WlKeyboard, _: u32, _: KeyEvent) {}
+}
+
+impl PointerHandler for App {
+    fn pointer_frame(&mut self, connection: &Connection, _: &QueueHandle<Self>, _: &wl_pointer::WlPointer, events: &[PointerEvent]) {
+        for event in events {
+            let (x, y) = (event.position.0 as f32, event.position.1 as f32);
+            match event.kind {
+                PointerEventKind::Enter { .. } => {
+                    if let Some(pointer) = &self.pointer {
+                        let _ = pointer.set_cursor(connection, CursorIcon::Default);
+                    }
+                    self.pointer_moved(x, y);
+                }
+                PointerEventKind::Leave { .. } => {
+                    self.model.hover = None;
+                    self.draw();
+                }
+                PointerEventKind::Motion { .. } => self.pointer_moved(x, y),
+                PointerEventKind::Press { button: BTN_LEFT, .. } => self.pointer_pressed(x, y),
+                PointerEventKind::Release { button: BTN_LEFT, .. } => self.pointer_released(x, y),
+                PointerEventKind::Axis { vertical, .. } => {
+                    let notch = ROW_HEIGHT * SCROLL_NOTCH_ROWS;
+                    let pixels = if vertical.discrete != 0 { vertical.discrete as f32 * notch } else { vertical.absolute as f32 };
+                    self.scroll(pixels);
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
+impl OutputHandler for App {
+    fn output_state(&mut self) -> &mut OutputState {
+        &mut self.output_state
+    }
+    fn new_output(&mut self, _: &Connection, _: &QueueHandle<Self>, _: wl_output::WlOutput) {}
+    fn update_output(&mut self, _: &Connection, _: &QueueHandle<Self>, _: wl_output::WlOutput) {}
+    fn output_destroyed(&mut self, _: &Connection, _: &QueueHandle<Self>, _: wl_output::WlOutput) {}
+}
+
+impl ShmHandler for App {
+    fn shm_state(&mut self) -> &mut Shm {
+        &mut self.shm
+    }
+}
+
+impl ProvidesRegistryState for App {
+    fn registry(&mut self) -> &mut RegistryState {
+        &mut self.registry_state
+    }
+    registry_handlers![OutputState, SeatState];
+}
+
+delegate_compositor!(App);
+delegate_output!(App);
+delegate_shm!(App);
+delegate_seat!(App);
+delegate_keyboard!(App);
+delegate_pointer!(App);
+delegate_xdg_shell!(App);
+delegate_xdg_window!(App);
+delegate_registry!(App);

@@ -18,6 +18,7 @@ const VOLUME_STEP_PERCENT: u32 = 5;
 pub const MAX_VOLUME_PERCENT: f32 = 100.0;
 const UPOWER_DISPLAY_DEVICE: &str = "/org/freedesktop/UPower/devices/DisplayDevice";
 pub const PROFILE_CYCLE: [&str; 3] = ["balanced", "performance", "power-saver"];
+const SETTINGS_PROGRAM: &str = "lowram-settings";
 const SCREEN_LOCKERS: [&str; 3] = ["swaylock", "gtklock", "hyprlock"];
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -267,6 +268,11 @@ pub fn available_power_actions() -> Vec<PowerAction> {
         actions.insert(0, action("Lock", "system-lock-screen-symbolic", &[locker], false));
     }
     actions
+}
+
+/// Launches the settings window (Wi-Fi, Bluetooth).
+pub fn open_settings() {
+    fire(&[SETTINGS_PROGRAM]);
 }
 
 pub fn run_power_action(action: &PowerAction) {

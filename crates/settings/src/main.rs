@@ -1,0 +1,46 @@
+//! Low-RAM settings window for Wi-Fi and Bluetooth (replaces gnome-control-center panels
+//! and nm-connection-editor / blueman for everyday use). Exits when the window closes.
+//!
+//! Usage: `lowram-settings [wifi|bluetooth | --dump <wifi|bluetooth> <file.png> [--prompt]]`
+
+mod app;
+mod bluetooth;
+mod cmd;
+mod model;
+mod render;
+mod theme;
+mod ui;
+mod wifi;
+
+use model::Page;
+use std::process::ExitCode;
+
+fn parse_page(word: Option<&str>) -> Result<Page, String> {
+    match word {
+        None | Some("wifi") => Ok(Page::Wifi),
+        Some("bluetooth") => Ok(Page::Bluetooth),
+        Some(other) => Err(format!("unknown page '{other}' (expected wifi or bluetooth)")),
+    }
+}
+
+fn run(args: &[String]) -> Result<(), String> {
+    let arg = |index: usize| args.get(index).map(String::as_str);
+    match arg(0) {
+        Some("--dump") => {
+            let with_prompt = args.iter().any(|a| a == "--prompt");
+            render::dump_png(parse_page(arg(1))?, with_prompt, arg(2).unwrap_or("settings.png"))
+        }
+        page => app::run(parse_page(page)?),
+    }
+}
+
+fn main() -> ExitCode {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    match run(&args) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => {
+            eprintln!("settings: {error}");
+            ExitCode::FAILURE
+        }
+    }
+}

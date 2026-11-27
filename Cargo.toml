@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/gfx", "crates/system-menu", "crates/dock", "crates/topbar"]
+members = ["crates/gfx", "crates/system-menu", "crates/dock", "crates/topbar", "crates/settings"]
 
 [profile.release]
 opt-level = "s"
