@@ -1,6 +1,6 @@
 # lowram-shell
 
-Low-RAM Rust replacements for GTK/Python/Qt shell components on wlroots compositors (developed on labwc). Same look and behavior, a fraction of the memory: each component uses about 4 MB instead of 45–60 MB.
+Low-RAM Rust replacements for GTK/Python/Qt shell components on wlroots compositors (developed on [labwc](https://github.com/labwc/labwc)). Same look and behavior, a fraction of the memory: each component uses about 4 MB instead of 45–60 MB.
 
 | Crate | Replaces | What it is |
 |---|---|---|
