@@ -7,6 +7,7 @@ use crate::theme::*;
 use crate::toplevels::{self, Toplevel};
 use crate::ui::{self, ItemView};
 use crate::visibility::Visibility;
+use crate::window_list::{self, Hit, ListView, WindowRow};
 use crate::{config, desktop::DesktopIndex, launch};
 use gfx::{Fonts, Pixmap};
 use smithay_client_toolkit::{
@@ -56,6 +57,15 @@ struct Surface {
     configured: bool,
 }
 
+/// Window list popup floating above the dock item `item_id`.
+struct WindowList {
+    surface: Surface,
+    item_id: String,
+    layout: window_list::Layout,
+    hover: Option<Hit>,
+    pressed: Option<Hit>,
+}
+
 struct App {
     registry_state: RegistryState,
     seat_state: SeatState,
@@ -75,6 +85,9 @@ struct App {
     visibility: Visibility,
     dock: Option<Surface>,
     hotspot: Option<Surface>,
+    list: Option<WindowList>,
+    /// Item whose list opens when `LIST_OPEN_DELAY_MS` elapsed and it is still hovered.
+    pending_list: Option<String>,
     pointer: Option<ThemedPointer>,
     seat: Option<wl_seat::WlSeat>,
     hover: Option<usize>,
@@ -141,6 +154,8 @@ impl App {
             visibility: Visibility::default(),
             dock: None,
             hotspot: None,
+            list: None,
+            pending_list: None,
             pointer: None,
             seat: None,
             hover: None,
@@ -172,6 +187,7 @@ impl App {
         self.sync_surfaces();
         self.resize_dock_if_needed();
         self.draw_dock();
+        self.refresh_list();
     }
 
     fn hide_if_pointer_away(&mut self) {
@@ -187,6 +203,8 @@ impl App {
         }
         if !want_dock && self.dock.is_some() {
             self.dock = None;
+            self.list = None;
+            self.pending_list = None;
             self.hover = None;
             self.pressed = None;
             self.visibility.dock_hidden();
@@ -201,10 +219,17 @@ impl App {
         (layout.size.0.ceil() as u32, layout.size.1.ceil() as u32)
     }
 
-    fn create_surface(&self, layer: Layer, namespace: &str, size: (u32, u32), pixel_scale: i32) -> Option<Surface> {
+    /// `placement` = (bottom, left) margins to float at a spot; `None` centers on the bottom edge.
+    fn create_surface(&self, layer: Layer, namespace: &str, size: (u32, u32), pixel_scale: i32, placement: Option<(i32, i32)>) -> Option<Surface> {
         let wl_surface = self.compositor.create_surface(&self.qh);
         let layer_surface = self.layer_shell.create_layer_surface(&self.qh, wl_surface, layer, Some(namespace), None);
-        layer_surface.set_anchor(Anchor::BOTTOM);
+        match placement {
+            Some((bottom, left)) => {
+                layer_surface.set_anchor(Anchor::BOTTOM | Anchor::LEFT);
+                layer_surface.set_margin(0, 0, bottom, left);
+            }
+            None => layer_surface.set_anchor(Anchor::BOTTOM),
+        }
         layer_surface.set_exclusive_zone(0);
         layer_surface.set_keyboard_interactivity(KeyboardInteractivity::None);
         layer_surface.set_size(size.0, size.1);
@@ -215,7 +240,7 @@ impl App {
     }
 
     fn create_dock(&mut self) {
-        self.dock = self.create_surface(Layer::Top, "dock", self.dock_logical_size(), self.scale);
+        self.dock = self.create_surface(Layer::Top, "dock", self.dock_logical_size(), self.scale, None);
         if self.visibility_revealed_by_hover() {
             self.after(REVEAL_SAFETY_MS, App::hide_if_pointer_away);
         }
@@ -232,7 +257,7 @@ impl App {
 
     fn create_hotspot(&mut self) {
         let size = (self.output_width() * HOTSPOT_WIDTH_PERCENT / 100, HOTSPOT_HEIGHT);
-        self.hotspot = self.create_surface(Layer::Top, "dock-hotspot", size, 1);
+        self.hotspot = self.create_surface(Layer::Top, "dock-hotspot", size, 1, None);
     }
 
     fn resize_dock_if_needed(&mut self) {
@@ -270,7 +295,8 @@ impl App {
             })
             .collect();
         let layout = ui::layout(self.items.len());
-        ui::paint(&mut dock.pixmap, &self.fonts, &layout, &views, self.hover, scale as f32);
+        let list_item = self.list.as_ref().and_then(|list| self.items.iter().position(|item| item.id == list.item_id));
+        ui::paint(&mut dock.pixmap, &self.fonts, &layout, &views, self.hover.or(list_item), scale as f32);
         present(dock, scale);
     }
 
@@ -290,9 +316,202 @@ impl App {
 
     fn hover_at(&mut self, x: f32, y: f32) {
         let hover = ui::layout(self.items.len()).hit_test(x, y);
-        if hover != self.hover {
-            self.hover = hover;
+        if hover == self.hover {
+            return;
+        }
+        self.hover = hover;
+        self.draw_dock();
+        self.on_item_hovered(hover);
+    }
+
+    /// Hovering another item swaps the list at once; resting on a multi-window item opens it after a delay.
+    /// Gaps between items keep the list so the pointer can travel up to it.
+    fn on_item_hovered(&mut self, hover: Option<usize>) {
+        let Some(item) = hover.and_then(|index| self.items.get(index)) else { return };
+        if item.windows.len() < 2 {
+            self.pending_list = None;
+            self.close_list();
+            return;
+        }
+        if self.list.as_ref().is_some_and(|list| list.item_id == item.id) {
+            return;
+        }
+        self.pending_list = Some(item.id.clone());
+        if self.list.is_some() {
+            self.open_pending_list();
+            return;
+        }
+        self.after(LIST_OPEN_DELAY_MS, App::open_pending_list);
+    }
+
+    fn hovered_item_id(&self) -> Option<&str> {
+        self.hover.and_then(|index| self.items.get(index)).map(|item| item.id.as_str())
+    }
+
+    fn open_pending_list(&mut self) {
+        let Some(item_id) = self.pending_list.take() else { return };
+        if self.hovered_item_id() != Some(item_id.as_str()) {
+            return;
+        }
+        self.open_list(&item_id);
+    }
+
+    fn close_list(&mut self) {
+        if self.list.take().is_some() {
             self.draw_dock();
+        }
+    }
+
+    /// The pointer has been outside dock and list for the close delay.
+    fn pointer_gone(&mut self) {
+        self.pending_list = None;
+        self.close_list();
+        self.after(HIDE_GRACE_MS.saturating_sub(LIST_CLOSE_DELAY_MS), App::hide_if_pointer_away);
+    }
+
+    fn schedule_pointer_gone(&mut self) {
+        self.after(LIST_CLOSE_DELAY_MS, App::pointer_gone);
+    }
+
+    /// Window titles of an item in row order.
+    fn item_titles(&self, item: &Item) -> Vec<&str> {
+        item.windows.iter().map(|&window| self.toplevels[window].title.as_str()).collect()
+    }
+
+    fn open_list(&mut self, item_id: &str) {
+        let Some(item) = self.items.iter().find(|item| item.id == item_id) else { return };
+        if item.windows.len() < 2 {
+            return;
+        }
+        let layout = window_list::layout(&self.fonts, &self.item_titles(item));
+        let size = (layout.size.0.ceil() as u32, layout.size.1.ceil() as u32);
+        let dock_layout = ui::layout(self.items.len());
+        let Some(item_position) = self.items.iter().position(|candidate| candidate.id == item_id) else { return };
+        let dock_left = (self.output_width() as f32 - dock_layout.size.0) / 2.0;
+        let item_center = dock_left + dock_layout.items[item_position].center_x();
+        let max_left = (self.output_width() as f32 - size.0 as f32 - LIST_EDGE_MARGIN).max(LIST_EDGE_MARGIN);
+        let left = (item_center - size.0 as f32 / 2.0).clamp(LIST_EDGE_MARGIN, max_left);
+        let bottom = dock_layout.size.1 + LIST_GAP_ABOVE_DOCK;
+        let Some(surface) = self.create_surface(Layer::Top, "dock-windows", size, self.scale, Some((bottom as i32, left as i32))) else {
+            return;
+        };
+        self.list = Some(WindowList { surface, item_id: item_id.to_owned(), layout, hover: None, pressed: None });
+        self.draw_dock();
+    }
+
+    /// Keeps an open list in sync with window changes (titles, focus, closed windows).
+    fn refresh_list(&mut self) {
+        let Some(item_id) = self.list.as_ref().map(|list| list.item_id.clone()) else { return };
+        let Some(item) = self.items.iter().find(|item| item.id == item_id).filter(|item| item.windows.len() >= 2) else {
+            self.close_list();
+            return;
+        };
+        let layout = window_list::layout(&self.fonts, &self.item_titles(item));
+        let same_size = self.list.as_ref().is_some_and(|list| list.layout.size == layout.size);
+        if same_size {
+            self.draw_list();
+            return;
+        }
+        self.list = None;
+        self.open_list(&item_id);
+    }
+
+    fn draw_list(&mut self) {
+        let scale = self.scale;
+        let icon_px = ROW_ICON_SIZE * scale as u32;
+        let Some(list) = self.list.as_ref() else { return };
+        let Some(item) = self.items.iter().find(|item| item.id == list.item_id) else { return };
+        if let Some(name) = item.icon_name.as_deref() {
+            self.icons.ensure(name, icon_px);
+        }
+        let Some(list) = self.list.as_mut().filter(|list| list.surface.configured) else { return };
+        let rows: Vec<WindowRow> = item
+            .windows
+            .iter()
+            .map(|&window| {
+                let toplevel = &self.toplevels[window];
+                WindowRow { title: &toplevel.title, focused: toplevel.is_activated(), minimized: toplevel.is_minimized() }
+            })
+            .collect();
+        let icon = item.icon_name.as_deref().and_then(|name| self.icons.get(name, icon_px));
+        let view = ListView { app_name: &item.name, icon, rows: &rows };
+        window_list::paint(&mut list.surface.pixmap, &self.fonts, &list.layout, &view, list.hover, scale as f32);
+        present(&mut list.surface, scale);
+    }
+
+    fn is_list_surface(&self, surface: &wl_surface::WlSurface) -> bool {
+        self.list.as_ref().is_some_and(|list| list.surface.layer.wl_surface() == surface)
+    }
+
+    fn window_of_row(&self, row: usize) -> Option<usize> {
+        let list = self.list.as_ref()?;
+        let item = self.items.iter().find(|item| item.id == list.item_id)?;
+        item.windows.get(row).copied()
+    }
+
+    fn focus_window(&mut self, window: usize) {
+        let (Some(seat), Some(toplevel)) = (&self.seat, self.toplevels.get(window)) else { return };
+        if toplevel.is_minimized() {
+            toplevel.handle.unset_minimized();
+        }
+        toplevel.handle.activate(seat);
+    }
+
+    fn list_pointer(&mut self, connection: &Connection, event: &PointerEvent) {
+        let (x, y) = (event.position.0 as f32, event.position.1 as f32);
+        match event.kind {
+            PointerEventKind::Enter { .. } => {
+                if let Some(pointer) = &self.pointer {
+                    let _ = pointer.set_cursor(connection, CursorIcon::Default);
+                }
+                self.cancel_timers();
+                self.visibility.pointer_entered_dock();
+            }
+            PointerEventKind::Leave { .. } => {
+                self.visibility.pointer_left_dock();
+                if let Some(list) = self.list.as_mut() {
+                    list.hover = None;
+                    list.pressed = None;
+                }
+                self.draw_list();
+                self.schedule_pointer_gone();
+            }
+            PointerEventKind::Motion { .. } => {
+                let Some(list) = self.list.as_mut() else { return };
+                let hover = window_list::hit_test(&list.layout, x, y);
+                if hover != list.hover {
+                    list.hover = hover;
+                    self.draw_list();
+                }
+            }
+            PointerEventKind::Press { button, .. } if button == BTN_LEFT || button == BTN_MIDDLE => {
+                let Some(list) = self.list.as_mut() else { return };
+                list.pressed = window_list::hit_test(&list.layout, x, y);
+            }
+            PointerEventKind::Release { button, .. } => self.list_release(button, x, y),
+            _ => {}
+        }
+    }
+
+    /// Left click focuses, middle click or the × closes the window.
+    fn list_release(&mut self, button: u32, x: f32, y: f32) {
+        let Some(list) = self.list.as_mut() else { return };
+        let released_on = window_list::hit_test(&list.layout, x, y);
+        let pressed = list.pressed.take();
+        let Some(hit) = released_on.filter(|hit| Some(*hit) == pressed) else { return };
+        match (hit, button) {
+            (Hit::Window(row), BTN_LEFT) => {
+                if let Some(window) = self.window_of_row(row) {
+                    self.focus_window(window);
+                }
+                self.close_list();
+            }
+            (Hit::Close(row), BTN_LEFT) | (Hit::Window(row), BTN_MIDDLE) => {
+                if let Some(toplevel) = self.window_of_row(row).and_then(|window| self.toplevels.get(window)) {
+                    toplevel.handle.close();
+                }
+            }
+            _ => {}
         }
     }
 
@@ -306,11 +525,7 @@ impl App {
             }
             return;
         };
-        let (Some(seat), Some(toplevel)) = (&self.seat, self.toplevels.get(window)) else { return };
-        if toplevel.is_minimized() {
-            toplevel.handle.unset_minimized();
-        }
-        toplevel.handle.activate(seat);
+        self.focus_window(window);
     }
 }
 
@@ -337,6 +552,9 @@ impl LayerShellHandler for App {
         if self.hotspot.as_ref().is_some_and(|hotspot| hotspot.layer.wl_surface() == layer.wl_surface()) {
             self.hotspot = None;
         }
+        if self.is_list_surface(layer.wl_surface()) {
+            self.list = None;
+        }
     }
 
     fn configure(&mut self, _: &Connection, _: &QueueHandle<Self>, layer: &LayerSurface, _: LayerSurfaceConfigure, _: u32) {
@@ -346,6 +564,11 @@ impl LayerShellHandler for App {
                 dock.configured = true;
             }
             self.draw_dock();
+        } else if self.is_list_surface(surface) {
+            if let Some(list) = self.list.as_mut() {
+                list.surface.configured = true;
+            }
+            self.draw_list();
         } else if self.is_hotspot_surface(surface) {
             if let Some(hotspot) = self.hotspot.as_mut() {
                 hotspot.configured = true;
@@ -385,6 +608,10 @@ impl SeatHandler for App {
 impl PointerHandler for App {
     fn pointer_frame(&mut self, connection: &Connection, _: &QueueHandle<Self>, _: &wl_pointer::WlPointer, events: &[PointerEvent]) {
         for event in events {
+            if self.is_list_surface(&event.surface) {
+                self.list_pointer(connection, event);
+                continue;
+            }
             let (x, y) = (event.position.0 as f32, event.position.1 as f32);
             let on_dock = self.is_dock_surface(&event.surface);
             match event.kind {
@@ -406,7 +633,7 @@ impl PointerHandler for App {
                     self.hover = None;
                     self.pressed = None;
                     self.draw_dock();
-                    self.after(HIDE_GRACE_MS, App::hide_if_pointer_away);
+                    self.schedule_pointer_gone();
                 }
                 PointerEventKind::Motion { .. } if on_dock => self.hover_at(x, y),
                 PointerEventKind::Press { button, .. } if on_dock && (button == BTN_LEFT || button == BTN_MIDDLE) => {
@@ -482,6 +709,7 @@ impl Dispatch<ZwlrForeignToplevelHandleV1, ()> for App {
         let Some(position) = state.toplevels.iter().position(|toplevel| &toplevel.handle == handle) else { return };
         match event {
             Event::AppId { app_id } => state.toplevels[position].app_id = app_id,
+            Event::Title { title } => state.toplevels[position].title = title,
             Event::State { state: packed } => state.toplevels[position].set_pending_states(&packed),
             Event::Done => {
                 state.toplevels[position].commit();

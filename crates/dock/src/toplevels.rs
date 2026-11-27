@@ -10,6 +10,7 @@ const STATE_FULLSCREEN: u32 = 3;
 pub struct Toplevel {
     pub handle: ZwlrForeignToplevelHandleV1,
     pub app_id: String,
+    pub title: String,
     pending_states: Vec<u32>,
     states: Vec<u32>,
     pub done: bool,
@@ -17,7 +18,7 @@ pub struct Toplevel {
 
 impl Toplevel {
     pub fn new(handle: ZwlrForeignToplevelHandleV1) -> Self {
-        Self { handle, app_id: String::new(), pending_states: Vec::new(), states: Vec::new(), done: false }
+        Self { handle, app_id: String::new(), title: String::new(), pending_states: Vec::new(), states: Vec::new(), done: false }
     }
 
     /// States arrive as a packed array of native-endian u32 values.

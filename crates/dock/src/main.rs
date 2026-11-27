@@ -11,6 +11,7 @@ mod theme;
 mod toplevels;
 mod ui;
 mod visibility;
+mod window_list;
 
 use std::fs::{File, OpenOptions};
 use std::process::ExitCode;
@@ -30,6 +31,10 @@ fn main() -> ExitCode {
     if args.first().map(String::as_str) == Some("--dump") {
         let path = args.get(1).map(String::as_str).unwrap_or("dock.png");
         return report(preview::dump_png(path));
+    }
+    if args.first().map(String::as_str) == Some("--dump-windows") {
+        let path = args.get(1).map(String::as_str).unwrap_or("dock-windows.png");
+        return report(preview::dump_window_list_png(path));
     }
     let Some(_lock) = acquire_instance_lock() else {
         eprintln!("dock: already running");

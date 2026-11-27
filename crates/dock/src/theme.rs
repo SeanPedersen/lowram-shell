@@ -23,6 +23,31 @@ pub const FALLBACK_OUTPUT_WIDTH: u32 = 1920;
 pub const HIDE_GRACE_MS: u64 = 600;
 pub const REVEAL_SAFETY_MS: u64 = 2500;
 
+pub const LIST_GAP_ABOVE_DOCK: f32 = 8.0;
+pub const LIST_EDGE_MARGIN: f32 = 8.0;
+pub const LIST_RADIUS: f32 = 14.0;
+pub const LIST_PADDING: f32 = 6.0;
+pub const LIST_MIN_WIDTH: f32 = 220.0;
+pub const LIST_MAX_WIDTH: f32 = 340.0;
+pub const LIST_HEADER_HEIGHT: f32 = 26.0;
+pub const LIST_HEADER_TEXT_SIZE: f32 = 11.5;
+pub const LIST_BORDER_WIDTH: f32 = 1.0;
+pub const ROW_HEIGHT: f32 = 34.0;
+pub const ROW_RADIUS: f32 = 9.0;
+pub const ROW_PADDING_X: f32 = 8.0;
+pub const ROW_ICON_SIZE: u32 = 20;
+pub const ROW_ICON_GAP: f32 = 10.0;
+pub const ROW_TEXT_SIZE: f32 = 13.0;
+pub const CLOSE_BUTTON_SIZE: f32 = 22.0;
+pub const CLOSE_BUTTON_INSET: f32 = 6.0;
+pub const CLOSE_GLYPH_SIZE: f32 = 17.0;
+pub const CLOSE_GLYPH: &str = "×";
+
+/// Hover must rest on an item this long before its window list opens.
+pub const LIST_OPEN_DELAY_MS: u64 = 280;
+/// Grace period after the pointer left dock and list before the list closes.
+pub const LIST_CLOSE_DELAY_MS: u64 = 350;
+
 pub const FONT_FAMILY: &str = "Adwaita Sans";
 pub const FALLBACK_LETTER_SIZE: f32 = 22.0;
 
@@ -43,4 +68,25 @@ pub fn fallback_tile() -> Color {
 }
 pub fn fallback_letter() -> Color {
     rgba(255, 255, 255, 0.9)
+}
+pub fn list_border() -> Color {
+    rgba(255, 255, 255, 0.10)
+}
+pub fn row_focused() -> Color {
+    rgba(255, 255, 255, 0.10)
+}
+pub fn text_focused() -> Color {
+    rgba(255, 255, 255, 0.96)
+}
+pub fn text_normal() -> Color {
+    rgba(255, 255, 255, 0.74)
+}
+pub fn text_minimized() -> Color {
+    rgba(255, 255, 255, 0.42)
+}
+pub fn text_header() -> Color {
+    rgba(255, 255, 255, 0.50)
+}
+pub fn close_hover() -> Color {
+    rgba(255, 255, 255, 0.18)
 }
