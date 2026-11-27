@@ -66,6 +66,14 @@ pub fn dock_background() -> Color {
 pub fn item_hover() -> Color {
     rgba(255, 255, 255, 0.07)
 }
+/// Tile highlight at full press intensity (held button, start of the release fade).
+pub fn item_press() -> Color {
+    rgba(255, 255, 255, 0.20)
+}
+/// Time the press highlight takes to fade out after the button is released.
+pub const PRESS_FADE_MS: u64 = 260;
+/// Redraw cadence while the press highlight fades (~60 fps); no timer runs otherwise.
+pub const PRESS_FADE_FRAME_MS: u64 = 16;
 pub fn dot_open() -> Color {
     rgba(255, 255, 255, 0.60)
 }

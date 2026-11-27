@@ -34,7 +34,7 @@ pub fn dump_png(path: &str) -> Result<(), String> {
     let scale = PREVIEW_SCALE as f32;
     let mut pixmap = Pixmap::new((layout.size.0 * scale).ceil() as u32, (layout.size.1 * scale).ceil() as u32)
         .ok_or("pixmap size")?;
-    ui::paint(&mut pixmap, &fonts, &layout, &views, Some(3), scale);
+    ui::paint(&mut pixmap, &fonts, &layout, &views, Some(3), Some((1, 1.0)), scale);
     pixmap.save_png(path).map_err(|error| error.to_string())
 }
 

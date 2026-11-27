@@ -60,12 +60,20 @@ fn paint_fallback_icon(pm: &mut Pixmap, fonts: &Fonts, label: &str, area: Area, 
     fonts.draw(pm, Weight::Bold, px, tile.center_x() * scale - width / 2.0, top, fallback_letter(), &letter);
 }
 
+/// Press highlight strength in 0..=1: full while held, then an ease-out fade over `PRESS_FADE_MS`.
+pub fn press_intensity(ms_since_release: u64) -> f32 {
+    let remaining = 1.0 - (ms_since_release as f32 / PRESS_FADE_MS as f32).min(1.0);
+    remaining * remaining
+}
+
+/// `press` = (item index, intensity in 0..=1) of the tile showing the click highlight.
 pub fn paint(
     pm: &mut Pixmap,
     fonts: &Fonts,
     layout: &Layout,
     views: &[ItemView],
     hover: Option<usize>,
+    press: Option<(usize, f32)>,
     scale: f32,
 ) {
     pm.fill(tiny_skia::Color::TRANSPARENT);
@@ -76,6 +84,10 @@ pub fn paint(
     for (index, (area, view)) in layout.items.iter().zip(views).enumerate() {
         if hover == Some(index) {
             fill_rounded(pm, area.scaled(scale), ITEM_RADIUS * scale, item_hover());
+        }
+        if let Some((_, intensity)) = press.filter(|(pressed, _)| *pressed == index) {
+            let color = item_press();
+            fill_rounded(pm, area.scaled(scale), ITEM_RADIUS * scale, with_alpha(color, color.alpha() * intensity));
         }
         match view.icon {
             Some(icon) => {
@@ -104,6 +116,13 @@ mod tests {
         let (one, three) = (layout(1), layout(3));
         assert!(three.size.0 > one.size.0);
         assert_eq!(three.items.len(), 3);
+    }
+
+    #[test]
+    fn press_intensity_fades_from_full_to_zero() {
+        assert_eq!(press_intensity(0), 1.0);
+        assert!(press_intensity(PRESS_FADE_MS / 2) < 0.5);
+        assert_eq!(press_intensity(PRESS_FADE_MS * 2), 0.0);
     }
 
     #[test]

@@ -39,7 +39,7 @@ use smithay_client_toolkit::{
     },
     shm::{Shm, ShmHandler, slot::SlotPool},
 };
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use wayland_client::{
     Connection, Dispatch, QueueHandle,
     globals::{GlobalList, registry_queue_init},
@@ -126,6 +126,9 @@ struct App {
     seat: Option<wl_seat::WlSeat>,
     hover: Option<usize>,
     pressed: Option<usize>,
+    /// Item id and release time of a click whose highlight is still fading out.
+    press_fade: Option<(String, Instant)>,
+    press_fade_ticking: bool,
     scale: i32,
     timer_generation: u64,
 }
@@ -196,6 +199,8 @@ impl App {
             seat: None,
             hover: None,
             pressed: None,
+            press_fade: None,
+            press_fade_ticking: false,
             scale: 1,
             timer_generation: 0,
         })
@@ -316,6 +321,35 @@ impl App {
         dock.layer.commit();
     }
 
+    /// Highlight of the held tile, else of the tile whose release fade is running.
+    fn press_highlight(&mut self) -> Option<(usize, f32)> {
+        if let Some(index) = self.pressed {
+            return Some((index, 1.0));
+        }
+        let (item_id, released_at) = self.press_fade.as_ref()?;
+        let elapsed_ms = released_at.elapsed().as_millis() as u64;
+        let index = self.items.iter().position(|item| &item.id == item_id).filter(|_| elapsed_ms < PRESS_FADE_MS);
+        let Some(index) = index else {
+            self.press_fade = None;
+            return None;
+        };
+        Some((index, ui::press_intensity(elapsed_ms)))
+    }
+
+    /// Redraws every frame while a release fade is running; idle otherwise.
+    fn schedule_press_fade_tick(&mut self) {
+        if self.press_fade_ticking || self.press_fade.is_none() {
+            return;
+        }
+        self.press_fade_ticking = true;
+        let timer = Timer::from_duration(Duration::from_millis(PRESS_FADE_FRAME_MS));
+        let _ = self.loop_handle.insert_source(timer, |_, _, app| {
+            app.press_fade_ticking = false;
+            app.draw_dock();
+            TimeoutAction::Drop
+        });
+    }
+
     fn draw_dock(&mut self) {
         let scale = self.scale;
         let icon_px = icon_size() * scale as u32;
@@ -324,6 +358,7 @@ impl App {
                 self.icons.ensure(name, icon_px);
             }
         }
+        let press = self.press_highlight();
         let Some(dock) = self.dock.as_mut().filter(|dock| dock.configured) else { return };
         let views: Vec<ItemView> = self
             .items
@@ -337,8 +372,9 @@ impl App {
             .collect();
         let layout = ui::layout(self.items.len());
         let list_item = self.list.as_ref().and_then(|list| self.items.iter().position(|item| item.id == list.item_id));
-        ui::paint(&mut dock.pixmap, &self.fonts, &layout, &views, self.hover.or(list_item), scale as f32);
+        ui::paint(&mut dock.pixmap, &self.fonts, &layout, &views, self.hover.or(list_item), press, scale as f32);
         present(dock, scale);
+        self.schedule_press_fade_tick();
     }
 
     fn draw_hotspot(&mut self) {
@@ -843,6 +879,8 @@ impl PointerHandler for App {
                             self.drag = None;
                         }
                     }
+                    self.press_fade = None;
+                    self.draw_dock();
                 }
                 PointerEventKind::Release { button, .. } if on_dock => {
                     if button == BTN_LEFT && self.finish_drag() {
@@ -857,7 +895,10 @@ impl PointerHandler for App {
                     }
                     let released_on = ui::layout(self.items.len()).hit_test(x, y);
                     let pressed = self.pressed.take();
-                    let Some(index) = released_on.filter(|index| Some(*index) == pressed) else { continue };
+                    let clicked = released_on.filter(|index| Some(*index) == pressed);
+                    self.press_fade = clicked.and_then(|index| self.items.get(index)).map(|item| (item.id.clone(), Instant::now()));
+                    self.draw_dock();
+                    let Some(index) = clicked else { continue };
                     match button {
                         BTN_LEFT => self.activate(index, false),
                         BTN_MIDDLE => self.activate(index, true),
