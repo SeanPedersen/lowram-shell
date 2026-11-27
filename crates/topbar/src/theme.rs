@@ -46,7 +46,7 @@ pub const CALENDAR_RADIUS: f32 = 16.0;
 pub const CALENDAR_BORDER_WIDTH: f32 = 1.0;
 pub const CALENDAR_TEXT_SIZE: f32 = 15.0;
 pub const CALENDAR_ARROW_SIZE: f32 = 20.0;
-pub const CALENDAR_TODAY_RADIUS: f32 = 10.0;
+pub const CALENDAR_TODAY_RADIUS: f32 = 14.0;
 pub const POPUP_CLOSE_GRACE_MS: u64 = 500;
 
 pub fn calendar_border() -> Color {

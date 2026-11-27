@@ -90,7 +90,8 @@ pub fn paint(painter: &mut Painter, month: Month, today: Option<&Today>) {
         let cell = cell_area(slot / COLUMNS, slot % COLUMNS);
         let is_today = today_day == Some(day);
         if is_today {
-            let highlight = Area::new(cell.center_x() - CALENDAR_TODAY_RADIUS * 1.4, cell.center_y() - CALENDAR_TODAY_RADIUS, CALENDAR_TODAY_RADIUS * 2.8, CALENDAR_TODAY_RADIUS * 2.0);
+            let diameter = CALENDAR_TODAY_RADIUS * 2.0;
+            let highlight = Area::new(cell.center_x() - CALENDAR_TODAY_RADIUS, cell.center_y() - CALENDAR_TODAY_RADIUS, diameter, diameter);
             fill_rounded(painter.pixmap, highlight.scaled(scale), CALENDAR_TODAY_RADIUS * scale, accent());
         }
         let color = if is_today { on_accent() } else { with_alpha(foreground(), 0.92) };
