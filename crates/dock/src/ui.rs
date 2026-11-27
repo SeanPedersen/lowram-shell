@@ -18,8 +18,8 @@ pub struct Layout {
 }
 
 fn item_size() -> (f32, f32) {
-    let width = ITEM_PADDING_X * 2.0 + ICON_SIZE as f32;
-    let height = ITEM_PADDING_TOP + ICON_SIZE as f32 + ITEM_PADDING_BOTTOM;
+    let width = ITEM_PADDING_X * 2.0 + icon_size() as f32;
+    let height = ITEM_PADDING_TOP + icon_size() as f32 + ITEM_PADDING_BOTTOM;
     (width, height)
 }
 
@@ -40,7 +40,7 @@ impl Layout {
 }
 
 fn paint_fallback_icon(pm: &mut Pixmap, fonts: &Fonts, label: &str, area: Area, scale: f32) {
-    let tile = Area::new(area.x + ITEM_PADDING_X, area.y + ITEM_PADDING_TOP, ICON_SIZE as f32, ICON_SIZE as f32);
+    let tile = Area::new(area.x + ITEM_PADDING_X, area.y + ITEM_PADDING_TOP, icon_size() as f32, icon_size() as f32);
     fill_rounded(pm, tile.scaled(scale), 10.0 * scale, fallback_tile());
     let Some(letter) = label.chars().next() else { return };
     let letter = letter.to_uppercase().to_string();

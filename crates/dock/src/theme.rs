@@ -3,13 +3,18 @@
 use gfx::Color;
 use gfx::draw::rgba;
 
-pub const ICON_SIZE: u32 = 44;
+/// Icon edge length in logical pixels (`icon-size` in the dock config); the dock scales with it.
+pub fn icon_size() -> u32 {
+    crate::config::icon_size()
+}
+
+pub const DEFAULT_ICON_SIZE: u32 = 52;
 pub const DOCK_RADIUS: f32 = 18.0;
 pub const DOCK_PADDING_X: f32 = 10.0;
-pub const DOCK_PADDING_TOP: f32 = 6.0;
-pub const DOCK_PADDING_BOTTOM: f32 = 8.0;
-pub const ITEM_PADDING_X: f32 = 6.0;
-pub const ITEM_PADDING_TOP: f32 = 4.0;
+pub const DOCK_PADDING_TOP: f32 = 4.0;
+pub const DOCK_PADDING_BOTTOM: f32 = 4.0;
+pub const ITEM_PADDING_X: f32 = 3.0;
+pub const ITEM_PADDING_TOP: f32 = 2.0;
 pub const ITEM_PADDING_BOTTOM: f32 = 10.0;
 pub const ITEM_MARGIN_X: f32 = 3.0;
 pub const ITEM_RADIUS: f32 = 12.0;

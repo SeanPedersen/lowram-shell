@@ -1,7 +1,7 @@
 //! Offscreen rendering of the dock (`--dump file.png`) for visual checks without a screenshot tool.
 
 use gfx::AppIcons;
-use crate::theme::{FONT_FAMILY, ICON_SIZE, ROW_ICON_SIZE};
+use crate::theme::{FONT_FAMILY, icon_size, ROW_ICON_SIZE};
 use crate::window_list::{self, Hit, ListView, WindowRow};
 use crate::{config, desktop::DesktopIndex, items, ui};
 use gfx::{Fonts, Pixmap};
@@ -14,7 +14,7 @@ pub fn dump_png(path: &str) -> Result<(), String> {
     let index = DesktopIndex::scan();
     let favorites = items::favorites_to_items(&config::favorites(), &index);
     let mut icons = AppIcons::new();
-    let icon_px = ICON_SIZE * PREVIEW_SCALE as u32;
+    let icon_px = icon_size() * PREVIEW_SCALE as u32;
     for item in &favorites {
         if let Some(name) = item.icon_name.as_deref() {
             icons.ensure(name, icon_px);

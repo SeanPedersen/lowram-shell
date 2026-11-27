@@ -277,7 +277,7 @@ impl App {
 
     fn draw_dock(&mut self) {
         let scale = self.scale;
-        let icon_px = ICON_SIZE * scale as u32;
+        let icon_px = icon_size() * scale as u32;
         for item in &self.items {
             if let Some(name) = item.icon_name.as_deref() {
                 self.icons.ensure(name, icon_px);
