@@ -1,0 +1,106 @@
+//! Dock layout, hit-testing and painting. Pure of Wayland: renders to a `Pixmap`.
+
+use crate::theme::*;
+use gfx::draw::{fill_rounded, with_alpha};
+use gfx::icons::blit;
+use gfx::{Area, Fonts, Pixmap, Weight};
+
+pub struct ItemView<'a> {
+    pub label: &'a str,
+    pub icon: Option<&'a Pixmap>,
+    pub running: bool,
+    pub focused: bool,
+}
+
+pub struct Layout {
+    pub size: (f32, f32),
+    pub items: Vec<Area>,
+}
+
+fn item_size() -> (f32, f32) {
+    let width = ITEM_PADDING_X * 2.0 + ICON_SIZE as f32;
+    let height = ITEM_PADDING_TOP + ICON_SIZE as f32 + ITEM_PADDING_BOTTOM;
+    (width, height)
+}
+
+pub fn layout(item_count: usize) -> Layout {
+    let (item_w, item_h) = item_size();
+    let pitch = item_w + 2.0 * ITEM_MARGIN_X;
+    let items = (0..item_count)
+        .map(|index| Area::new(DOCK_PADDING_X + ITEM_MARGIN_X + index as f32 * pitch, DOCK_PADDING_TOP, item_w, item_h))
+        .collect();
+    let width = 2.0 * DOCK_PADDING_X + item_count as f32 * pitch;
+    Layout { size: (width.max(1.0), DOCK_PADDING_TOP + item_h + DOCK_PADDING_BOTTOM), items }
+}
+
+impl Layout {
+    pub fn hit_test(&self, x: f32, y: f32) -> Option<usize> {
+        self.items.iter().position(|area| area.contains(x, y))
+    }
+}
+
+fn paint_fallback_icon(pm: &mut Pixmap, fonts: &Fonts, label: &str, area: Area, scale: f32) {
+    let tile = Area::new(area.x + ITEM_PADDING_X, area.y + ITEM_PADDING_TOP, ICON_SIZE as f32, ICON_SIZE as f32);
+    fill_rounded(pm, tile.scaled(scale), 10.0 * scale, fallback_tile());
+    let Some(letter) = label.chars().next() else { return };
+    let letter = letter.to_uppercase().to_string();
+    let px = FALLBACK_LETTER_SIZE * scale;
+    let width = fonts.measure(Weight::Bold, px, &letter);
+    let top = tile.center_y() * scale - fonts.line_height(Weight::Bold, px) / 2.0;
+    fonts.draw(pm, Weight::Bold, px, tile.center_x() * scale - width / 2.0, top, fallback_letter(), &letter);
+}
+
+pub fn paint(
+    pm: &mut Pixmap,
+    fonts: &Fonts,
+    layout: &Layout,
+    views: &[ItemView],
+    hover: Option<usize>,
+    scale: f32,
+) {
+    pm.fill(tiny_skia::Color::TRANSPARENT);
+    // Extended below the buffer so only the top corners are rounded.
+    let body = Area::new(0.0, 0.0, layout.size.0, layout.size.1 + DOCK_RADIUS);
+    fill_rounded(pm, body.scaled(scale), DOCK_RADIUS * scale, dock_background());
+
+    for (index, (area, view)) in layout.items.iter().zip(views).enumerate() {
+        if hover == Some(index) {
+            fill_rounded(pm, area.scaled(scale), ITEM_RADIUS * scale, item_hover());
+        }
+        match view.icon {
+            Some(icon) => {
+                let x = ((area.x + ITEM_PADDING_X) * scale).round() as i32;
+                let y = ((area.y + ITEM_PADDING_TOP) * scale).round() as i32;
+                blit(pm, icon, x, y);
+            }
+            None => paint_fallback_icon(pm, fonts, view.label, *area, scale),
+        }
+        if !view.running {
+            continue;
+        }
+        let dot_color = if view.focused { dot_focused() } else { dot_open() };
+        let center_y = area.y + area.h * DOT_CENTER_Y_FRACTION;
+        let dot = Area::new(area.center_x() - DOT_RADIUS, center_y - DOT_RADIUS, DOT_RADIUS * 2.0, DOT_RADIUS * 2.0);
+        fill_rounded(pm, dot.scaled(scale), DOT_RADIUS * scale, with_alpha(dot_color, dot_color.alpha()));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn layout_width_grows_with_item_count() {
+        let (one, three) = (layout(1), layout(3));
+        assert!(three.size.0 > one.size.0);
+        assert_eq!(three.items.len(), 3);
+    }
+
+    #[test]
+    fn hit_test_finds_item_under_pointer() {
+        let dock = layout(2);
+        let second = dock.items[1];
+        assert_eq!(dock.hit_test(second.center_x(), second.center_y()), Some(1));
+        assert_eq!(dock.hit_test(0.0, 0.0), None);
+    }
+}

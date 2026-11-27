@@ -1,0 +1,295 @@
+//! System state readers and actions behind the quick-settings popover.
+//!
+//! Thin wrappers over wpctl, nmcli, bluetoothctl, powerprofilesctl, upower and
+//! systemctl. Readers are pure parsers over command output; writers are
+//! fire-and-forget so the UI never blocks.
+
+use std::io::Read;
+use std::os::unix::process::CommandExt;
+use std::process::{Command, Stdio};
+use std::thread;
+use std::time::{Duration, Instant};
+
+const COMMAND_TIMEOUT: Duration = Duration::from_secs(2);
+const POLL_INTERVAL: Duration = Duration::from_millis(5);
+const SINK: &str = "@DEFAULT_AUDIO_SINK@";
+const VOLUME_LIMIT: &str = "1.0";
+const VOLUME_STEP_PERCENT: u32 = 5;
+pub const MAX_VOLUME_PERCENT: f32 = 100.0;
+const UPOWER_DISPLAY_DEVICE: &str = "/org/freedesktop/UPower/devices/DisplayDevice";
+pub const PROFILE_CYCLE: [&str; 3] = ["balanced", "performance", "power-saver"];
+const SCREEN_LOCKERS: [&str; 3] = ["swaylock", "gtklock", "hyprlock"];
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Volume {
+    pub percent: u32,
+    pub muted: bool,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Toggle {
+    pub enabled: bool,
+    pub detail: String,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Battery {
+    pub percent: u32,
+    pub charging: bool,
+}
+
+#[derive(Clone, Debug)]
+pub struct PowerAction {
+    pub label: &'static str,
+    pub icon: &'static str,
+    pub command: Vec<String>,
+    pub needs_confirmation: bool,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Snapshot {
+    pub volume: Volume,
+    pub wifi: Toggle,
+    pub bluetooth: Toggle,
+    pub profile: String,
+    pub profiles: Vec<&'static str>,
+    pub battery: Option<Battery>,
+}
+
+fn read(program: &str, args: &[&str]) -> String {
+    let spawned = Command::new(program)
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn();
+    let Ok(mut child) = spawned else { return String::new() };
+    let deadline = Instant::now() + COMMAND_TIMEOUT;
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => break,
+            Ok(None) if Instant::now() < deadline => thread::sleep(POLL_INTERVAL),
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return String::new();
+            }
+        }
+    }
+    let mut output = String::new();
+    if let Some(mut stdout) = child.stdout.take() {
+        let _ = stdout.read_to_string(&mut output);
+    }
+    output
+}
+
+/// Starts a detached process; a waiter thread reaps it so no zombie is left behind.
+pub fn fire(command: &[&str]) {
+    let Some((program, args)) = command.split_first() else { return };
+    let spawned = Command::new(program)
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .process_group(0)
+        .spawn();
+    if let Ok(mut child) = spawned {
+        thread::spawn(move || {
+            let _ = child.wait();
+        });
+    }
+}
+
+pub fn read_volume() -> Volume {
+    let output = read("wpctl", &["get-volume", SINK]); // "Volume: 0.45 [MUTED]"
+    let parsed = output.split_whitespace().nth(1).and_then(|field| field.parse::<f32>().ok());
+    match parsed {
+        Some(fraction) => Volume {
+            percent: (fraction * 100.0).round().max(0.0) as u32,
+            muted: output.contains("[MUTED]"),
+        },
+        None => Volume { percent: 0, muted: true },
+    }
+}
+
+pub fn set_volume(percent: u32) {
+    fire(&["wpctl", "set-volume", SINK, &format!("{percent}%")]);
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VolumeStep {
+    Raise,
+    Lower,
+    ToggleMute,
+}
+
+impl VolumeStep {
+    pub fn parse(word: &str) -> Option<Self> {
+        match word {
+            "raise" => Some(Self::Raise),
+            "lower" => Some(Self::Lower),
+            "mute" => Some(Self::ToggleMute),
+            _ => None,
+        }
+    }
+
+    pub fn word(self) -> &'static str {
+        match self {
+            Self::Raise => "raise",
+            Self::Lower => "lower",
+            Self::ToggleMute => "mute",
+        }
+    }
+}
+
+/// Applies a media-key step synchronously and returns the resulting volume for the OSD.
+pub fn step_volume(step: VolumeStep) -> Volume {
+    let adjust = |delta: &str| {
+        read("wpctl", &["set-volume", "-l", VOLUME_LIMIT, SINK, &format!("{VOLUME_STEP_PERCENT}%{delta}")])
+    };
+    match step {
+        VolumeStep::Raise => {
+            read("wpctl", &["set-mute", SINK, "0"]);
+            adjust("+");
+        }
+        VolumeStep::Lower => {
+            adjust("-");
+        }
+        VolumeStep::ToggleMute => {
+            read("wpctl", &["set-mute", SINK, "toggle"]);
+        }
+    }
+    read_volume()
+}
+
+pub fn toggle_mute() {
+    fire(&["wpctl", "set-mute", SINK, "toggle"]);
+}
+
+pub fn read_wifi() -> Toggle {
+    if read("nmcli", &["radio", "wifi"]).trim() != "enabled" {
+        return Toggle { enabled: false, detail: "Off".into() };
+    }
+    let active = read("nmcli", &["-t", "-f", "NAME,TYPE", "connection", "show", "--active"]);
+    for line in active.lines() {
+        let Some((name, kind)) = line.rsplit_once(':') else { continue };
+        if kind == "802-11-wireless" {
+            return Toggle { enabled: true, detail: name.replace("\\:", ":") };
+        }
+    }
+    Toggle { enabled: true, detail: "Not connected".into() }
+}
+
+pub fn set_wifi(enabled: bool) {
+    fire(&["nmcli", "radio", "wifi", if enabled { "on" } else { "off" }]);
+}
+
+pub fn read_bluetooth() -> Toggle {
+    if !read("bluetoothctl", &["show"]).contains("Powered: yes") {
+        return Toggle { enabled: false, detail: "Off".into() };
+    }
+    let listing = read("bluetoothctl", &["devices", "Connected"]);
+    let devices: Vec<&str> = listing.lines().filter(|line| line.starts_with("Device ")).collect();
+    let detail = match devices.as_slice() {
+        [] => "On".to_owned(),
+        [only] => only.splitn(3, ' ').nth(2).unwrap_or("On").to_owned(),
+        many => format!("{} devices", many.len()),
+    };
+    Toggle { enabled: true, detail }
+}
+
+pub fn set_bluetooth(enabled: bool) {
+    fire(&["bluetoothctl", "power", if enabled { "on" } else { "off" }]);
+}
+
+pub fn read_power_profile() -> String {
+    let current = read("powerprofilesctl", &["get"]);
+    let current = current.trim();
+    if current.is_empty() { PROFILE_CYCLE[0].to_owned() } else { current.to_owned() }
+}
+
+pub fn read_available_profiles() -> Vec<&'static str> {
+    let listing = read("powerprofilesctl", &["list"]);
+    let listed: Vec<&str> = listing
+        .lines()
+        .filter(|line| line.trim_end().ends_with(':'))
+        .map(|line| line.trim().trim_start_matches('*').trim().trim_end_matches(':'))
+        .collect();
+    let available: Vec<&'static str> =
+        PROFILE_CYCLE.into_iter().filter(|name| listed.contains(name)).collect();
+    if available.is_empty() { vec![PROFILE_CYCLE[0]] } else { available }
+}
+
+pub fn next_power_profile(current: &str, available: &[&'static str]) -> &'static str {
+    match available.iter().position(|name| *name == current) {
+        Some(index) => available[(index + 1) % available.len()],
+        None => available[0],
+    }
+}
+
+pub fn set_power_profile(profile: &str) {
+    fire(&["powerprofilesctl", "set", profile]);
+}
+
+pub fn read_battery() -> Option<Battery> {
+    let report = read("upower", &["-i", UPOWER_DISPLAY_DEVICE]);
+    let field = |key: &str| {
+        report
+            .lines()
+            .filter_map(|line| line.split_once(':'))
+            .find(|(name, _)| name.trim() == key)
+            .map(|(_, value)| value.trim().to_owned())
+    };
+    let percent = field("percentage")?.trim_end_matches('%').parse().ok()?;
+    let charging = matches!(field("state").as_deref(), Some("charging" | "fully-charged"));
+    Some(Battery { percent, charging })
+}
+
+fn command_exists(name: &str) -> bool {
+    std::env::var_os("PATH")
+        .is_some_and(|paths| std::env::split_paths(&paths).any(|dir| dir.join(name).is_file()))
+}
+
+pub fn available_power_actions() -> Vec<PowerAction> {
+    let action = |label, icon, command: &[&str], needs_confirmation| PowerAction {
+        label,
+        icon,
+        command: command.iter().map(|part| part.to_string()).collect(),
+        needs_confirmation,
+    };
+    let mut actions = vec![
+        action("Suspend", "weather-clear-night-symbolic", &["systemctl", "suspend"], false),
+        action("Restart", "system-reboot-symbolic", &["systemctl", "reboot"], true),
+        action("Power Off", "system-shutdown-symbolic", &["systemctl", "poweroff"], true),
+        action("Log Out", "system-log-out-symbolic", &["labwc", "--exit"], true),
+    ];
+    if let Some(locker) = SCREEN_LOCKERS.into_iter().find(|name| command_exists(name)) {
+        actions.insert(0, action("Lock", "system-lock-screen-symbolic", &[locker], false));
+    }
+    actions
+}
+
+pub fn run_power_action(action: &PowerAction) {
+    let command: Vec<&str> = action.command.iter().map(String::as_str).collect();
+    fire(&command);
+}
+
+/// Reads all system state concurrently; each reader blocks on a subprocess.
+pub fn read_snapshot() -> Snapshot {
+    thread::scope(|scope| {
+        let volume = scope.spawn(read_volume);
+        let wifi = scope.spawn(read_wifi);
+        let bluetooth = scope.spawn(read_bluetooth);
+        let profile = scope.spawn(read_power_profile);
+        let profiles = scope.spawn(read_available_profiles);
+        let battery = scope.spawn(read_battery);
+        Snapshot {
+            volume: volume.join().unwrap_or_default(),
+            wifi: wifi.join().unwrap_or_default(),
+            bluetooth: bluetooth.join().unwrap_or_default(),
+            profile: profile.join().unwrap_or_else(|_| PROFILE_CYCLE[0].to_owned()),
+            profiles: profiles.join().unwrap_or_else(|_| vec![PROFILE_CYCLE[0]]),
+            battery: battery.join().unwrap_or(None),
+        }
+    })
+}
