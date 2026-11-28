@@ -259,7 +259,7 @@ pub fn available_power_actions() -> Vec<PowerAction> {
         needs_confirmation,
     };
     let mut actions = vec![
-        action("Suspend", "weather-clear-night-symbolic", &["systemctl", "suspend"], false),
+        action("Suspend", "weather-clear-night-symbolic", &["systemctl", "suspend"], true),
         action("Log Out", "system-log-out-symbolic", &["labwc", "--exit"], true),
         action("Restart", "system-reboot-symbolic", &["systemctl", "reboot"], true),
         action("Power Off", "system-shutdown-symbolic", &["systemctl", "poweroff"], true),
