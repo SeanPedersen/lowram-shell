@@ -23,11 +23,12 @@ pub fn load_icons() -> Icons {
     Icons::new(ICON_THEME_DIRS.iter().map(PathBuf::from).collect())
 }
 
-pub fn dump_png(path: &str) -> Result<(), String> {
+pub fn dump_png(path: &str, expand_output: bool) -> Result<(), String> {
     const DUMP_SCALE: f32 = 2.0;
     let fonts = load_fonts()?;
     let mut icons = load_icons();
     let mut model = Model::new();
+    model.output_expanded = expand_output;
     let snapshot = backends::read_snapshot();
     model.slider_percent = if snapshot.volume.muted { 0.0 } else { snapshot.volume.percent as f32 };
     model.snapshot = Some(snapshot);

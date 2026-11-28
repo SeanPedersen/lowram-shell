@@ -34,6 +34,13 @@ pub struct Toggle {
 }
 
 #[derive(Clone, Debug, PartialEq)]
+pub struct AudioSink {
+    pub id: u32,
+    pub name: String,
+    pub is_default: bool,
+}
+
+#[derive(Clone, Debug, PartialEq)]
 pub struct Battery {
     pub percent: u32,
     pub charging: bool,
@@ -50,6 +57,7 @@ pub struct PowerAction {
 #[derive(Clone, Debug, PartialEq)]
 pub struct Snapshot {
     pub volume: Volume,
+    pub sinks: Vec<AudioSink>,
     pub wifi: Toggle,
     pub bluetooth: Toggle,
     pub profile: String,
@@ -161,6 +169,52 @@ pub fn step_volume(step: VolumeStep) -> Volume {
         }
     }
     read_volume()
+}
+
+/// Parses the `Sinks:` block of `wpctl status`, e.g. ` │  *   65. TG-116C   [vol: 0.67]`.
+pub fn parse_sinks(status: &str) -> Vec<AudioSink> {
+    let tree_decoration = |c: char| c.is_whitespace() || matches!(c, '│' | '├' | '└' | '─');
+    let mut in_sinks = false;
+    let mut sinks = Vec::new();
+    for line in status.lines() {
+        let body = line.trim_start_matches(tree_decoration);
+        if body.starts_with("Sinks:") {
+            in_sinks = true;
+            continue;
+        }
+        if !in_sinks {
+            continue;
+        }
+        if body.is_empty() {
+            break;
+        }
+        let (is_default, entry) = match body.strip_prefix('*') {
+            Some(rest) => (true, rest.trim_start()),
+            None => (false, body),
+        };
+        let Some((id, rest)) = entry.split_once(". ") else { break };
+        let Ok(id) = id.parse() else { break };
+        let name = rest.rsplit_once(" [vol:").map_or(rest, |(name, _)| name).trim();
+        sinks.push(AudioSink { id, name: name.to_owned(), is_default });
+    }
+    sinks
+}
+
+pub fn read_sinks() -> Vec<AudioSink> {
+    parse_sinks(&read("wpctl", &["status"]))
+}
+
+/// The sink after the current default, wrapping around; `None` when there is nothing to switch to.
+pub fn next_sink(sinks: &[AudioSink]) -> Option<&AudioSink> {
+    if sinks.len() < 2 {
+        return None;
+    }
+    let current = sinks.iter().position(|sink| sink.is_default).unwrap_or(sinks.len() - 1);
+    sinks.get((current + 1) % sinks.len())
+}
+
+pub fn set_default_sink(id: u32) {
+    fire(&["wpctl", "set-default", &id.to_string()]);
 }
 
 pub fn toggle_mute() {
@@ -294,6 +348,7 @@ pub fn run_power_action(action: &PowerAction) {
 pub fn read_snapshot() -> Snapshot {
     thread::scope(|scope| {
         let volume = scope.spawn(read_volume);
+        let sinks = scope.spawn(read_sinks);
         let wifi = scope.spawn(read_wifi);
         let bluetooth = scope.spawn(read_bluetooth);
         let profile = scope.spawn(read_power_profile);
@@ -301,6 +356,7 @@ pub fn read_snapshot() -> Snapshot {
         let battery = scope.spawn(read_battery);
         Snapshot {
             volume: volume.join().unwrap_or_default(),
+            sinks: sinks.join().unwrap_or_default(),
             wifi: wifi.join().unwrap_or_default(),
             bluetooth: bluetooth.join().unwrap_or_default(),
             profile: profile.join().unwrap_or_else(|_| PROFILE_CYCLE[0].to_owned()),
@@ -308,4 +364,27 @@ pub fn read_snapshot() -> Snapshot {
             battery: battery.join().unwrap_or(None),
         }
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const STATUS: &str = "Audio\n ├─ Devices:\n │      43. Built-in Audio  [alsa]\n │  \n ├─ Sinks:\n │      52. Built-in Audio Analog Stereo        [vol: 0.40]\n │  *   65. TG-116C                             [vol: 0.67]\n │  \n ├─ Sources:\n │      53. Mic  [vol: 1.00]\n";
+
+    #[test]
+    fn parses_sinks_with_default_marker() {
+        let sinks = parse_sinks(STATUS);
+        assert_eq!(sinks.len(), 2);
+        assert_eq!(sinks[0].name, "Built-in Audio Analog Stereo");
+        assert!(!sinks[0].is_default);
+        assert_eq!((sinks[1].id, sinks[1].name.as_str(), sinks[1].is_default), (65, "TG-116C", true));
+    }
+
+    #[test]
+    fn next_sink_wraps_and_needs_two() {
+        let sinks = parse_sinks(STATUS);
+        assert_eq!(next_sink(&sinks).map(|s| s.id), Some(52));
+        assert!(next_sink(&sinks[..1]).is_none());
+    }
 }

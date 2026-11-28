@@ -331,6 +331,12 @@ impl App {
         let Some(window) = self.window.as_mut().filter(|w| w.configured) else { return };
         let layout = ui::layout(&self.model, &self.fonts);
         let scale = self.scale as f32;
+        let pixel_size = (layout.size.0 as u32 * self.scale as u32, layout.size.1 as u32 * self.scale as u32);
+        if (window.pixmap.width(), window.pixmap.height()) != pixel_size {
+            let Some(pixmap) = Pixmap::new(pixel_size.0, pixel_size.1) else { return };
+            window.pixmap = pixmap;
+            window.layer.set_size(layout.size.0 as u32, layout.size.1 as u32);
+        }
         let mut painter = Painter { pixmap: &mut window.pixmap, fonts: &self.fonts, icons: &mut self.icons, scale };
         ui::paint(&mut painter, &self.model, &layout);
 
@@ -453,6 +459,14 @@ impl App {
             (Hit::Mute, _) => {
                 backends::toggle_mute();
                 self.refresh_soon();
+            }
+            (Hit::Output, _) => self.model.output_expanded = !self.model.output_expanded,
+            (Hit::Device(index), Some(s)) => {
+                self.model.output_expanded = false;
+                if let Some(sink) = s.sinks.get(index).filter(|sink| !sink.is_default) {
+                    backends::set_default_sink(sink.id);
+                    self.refresh_soon();
+                }
             }
             (Hit::Wifi, Some(s)) => {
                 backends::set_wifi(!s.wifi.enabled);

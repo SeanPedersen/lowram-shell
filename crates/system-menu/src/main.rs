@@ -29,7 +29,7 @@ fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let file_arg = |default: &'static str| args.get(1).map(String::as_str).unwrap_or(default);
     let result = match args.first().map(String::as_str) {
-        Some("--dump") => render::dump_png(file_arg("system-menu.png")),
+        Some("--dump") => render::dump_png(file_arg("system-menu.png"), args.get(2).is_some_and(|flag| flag == "--expand")),
         Some("--dump-osd") => render::dump_osd_png(file_arg("system-menu-osd.png")),
         Some("--volume") => step_volume(args.get(1).map(String::as_str)),
         Some("--preload") if ipc::is_running() => Ok(()),
