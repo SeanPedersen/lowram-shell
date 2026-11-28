@@ -29,3 +29,16 @@ pub fn sibling_binary(name: &str) -> String {
         .filter(|path| path.is_file())
         .map_or_else(|| name.to_owned(), |path| path.to_string_lossy().into_owned())
 }
+
+/// Shell command that starts the app of a tray item via its .desktop entry, trying the full id,
+/// the id without its `-indicator`/`-client` style suffix, and its first dash-separated word.
+pub fn desktop_launch_command(app_id: &str) -> Option<String> {
+    let first_word = app_id.split('-').next().unwrap_or_default();
+    let candidates = [app_id, first_word];
+    let commands: Vec<String> = candidates
+        .iter()
+        .filter(|candidate| !candidate.is_empty() && candidate.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.')))
+        .map(|candidate| format!("gtk-launch {candidate}"))
+        .collect();
+    (!commands.is_empty()).then(|| commands.join(" || "))
+}

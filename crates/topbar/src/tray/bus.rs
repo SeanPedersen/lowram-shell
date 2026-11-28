@@ -26,6 +26,8 @@ trait Item {
     #[zbus(property)]
     fn title(&self) -> zbus::Result<String>;
     #[zbus(property)]
+    fn id(&self) -> zbus::Result<String>;
+    #[zbus(property)]
     fn icon_name(&self) -> zbus::Result<String>;
     #[zbus(property)]
     fn icon_theme_path(&self) -> zbus::Result<String>;
@@ -131,6 +133,8 @@ fn normalize_service(service: &str, sender: Option<&str>) -> String {
     format!("{service}{DEFAULT_ITEM_PATH}")
 }
 
+const AYATANA_PATH_PREFIX: &str = "/org/ayatana/";
+
 fn split_key(key: &str) -> (&str, &str) {
     key.find('/').map_or((key, DEFAULT_ITEM_PATH), |at| key.split_at(at))
 }
@@ -174,6 +178,8 @@ async fn read_item(connection: &Connection, key: &str) -> Option<TrayItem> {
     Some(TrayItem {
         key: key.to_owned(),
         title: proxy.title().await.unwrap_or_default(),
+        app_id: proxy.id().await.unwrap_or_default(),
+        activate_is_noop: split_key(key).1.starts_with(AYATANA_PATH_PREFIX),
         icon,
         has_menu: !menu_path.is_empty() && menu_path != "/",
         menu_only: proxy.item_is_menu().await.unwrap_or(false),

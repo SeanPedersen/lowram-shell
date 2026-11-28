@@ -21,6 +21,10 @@ pub struct TrayItem {
     /// Unique registration key (`bus-name/object-path`).
     pub key: String,
     pub title: String,
+    /// Application id from the item (`Id`), used to find its .desktop entry.
+    pub app_id: String,
+    /// libappindicator item: its `Activate` is a no-op, so the app has to be launched instead.
+    pub activate_is_noop: bool,
     pub icon: IconSource,
     pub has_menu: bool,
     /// The item only offers a menu (no primary action).

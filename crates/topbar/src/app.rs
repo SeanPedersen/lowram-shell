@@ -438,6 +438,11 @@ impl App {
                 self.send(TrayCommand::FetchMenu { key });
             }
             (true, false) => self.send(TrayCommand::ContextMenu { key, x, y }),
+            (false, _) if item.activate_is_noop => {
+                if let Some(command) = launch::desktop_launch_command(&item.app_id) {
+                    launch::launch(&command);
+                }
+            }
             (false, _) => self.send(TrayCommand::Activate { key, x, y }),
         }
     }
