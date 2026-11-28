@@ -8,7 +8,7 @@ use crate::theme::*;
 use crate::ui::{self, Content, Layout, Painter, Target};
 use crate::menu_ui::{self, MenuLayout};
 use crate::tray::{self, IconSource, MenuEntry, TrayCommand, TrayEvent, TrayItem};
-use crate::{bartext, clock, launch, watch};
+use crate::{bartext, clock, launch, status, watch};
 use futures_channel::mpsc::UnboundedSender;
 use gfx::{AppIcons, Fonts, Icons, Pixmap};
 use smithay_client_toolkit::{
@@ -121,6 +121,7 @@ struct App {
     scale: i32,
     text: String,
     clock: clock::ClockText,
+    status: status::Status,
     hover: Option<Target>,
     pressed: Option<(Target, u32)>,
     pressed_popup: Option<usize>,
@@ -222,7 +223,7 @@ impl App {
             qh: qh.clone(),
             loop_handle,
             fonts: Fonts::load(FONT_FAMILY).ok_or("cannot load font")?,
-            icons: Icons::new(vec![PathBuf::from(ICON_DIR)]),
+            icons: Icons::new(ICON_DIRS.iter().map(PathBuf::from).collect()),
             pointer: None,
             bar_width: 0,
             popup: None,
@@ -235,6 +236,7 @@ impl App {
             scale: 1,
             text: bartext::read(),
             clock: clock::now(),
+            status: status::read(),
             hover: None,
             pressed: None,
             pressed_popup: None,
@@ -244,7 +246,7 @@ impl App {
     }
 
     fn layout(&self) -> Layout {
-        ui::layout(self.bar_width as f32, &self.fonts, &self.clock, self.tray_items.len())
+        ui::layout(self.bar_width as f32, &self.fonts, &self.clock, &self.status, self.tray_items.len())
     }
 
     fn refresh_text(&mut self) {
@@ -258,10 +260,12 @@ impl App {
 
     fn refresh_clock(&mut self) {
         let clock = clock::now();
-        if clock == self.clock {
+        let status = status::read();
+        if clock == self.clock && status == self.status {
             return;
         }
         self.clock = clock;
+        self.status = status;
         self.draw_bar();
         self.draw_popup();
     }
@@ -279,7 +283,7 @@ impl App {
         let layout = self.layout();
         let scale = self.scale;
         let Some(pixmap) = self.bar.pixmap.as_mut() else { return };
-        let content = Content { text: &self.text, clock: &self.clock, tray: &self.tray_icons };
+        let content = Content { text: &self.text, clock: &self.clock, status: &self.status, tray: &self.tray_icons };
         let mut painter = Painter { pixmap, fonts: &self.fonts, icons: &mut self.icons, scale: scale as f32 };
         ui::paint(&mut painter, &layout, &content, self.hover);
         self.bar.present(scale);

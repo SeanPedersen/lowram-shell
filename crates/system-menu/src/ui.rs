@@ -90,6 +90,21 @@ pub fn layout(model: &Model, fonts: &Fonts) -> Layout {
     let content_w = CARD_WIDTH - 2.0 * inset;
     let mut y = inset;
 
+    let power_row = Area::new(inset, y, content_w, ROUND_BUTTON);
+    let mut hits: Vec<Hit> = match model.confirming {
+        Some(_) => vec![Hit::Cancel, Hit::Confirm],
+        None => std::iter::once(Hit::Settings).chain((0..model.actions.len()).map(Hit::Action)).collect(),
+    };
+    let mut buttons = Vec::with_capacity(hits.len());
+    let mut right = inset + content_w;
+    while let Some(hit) = hits.pop() {
+        right -= ROUND_BUTTON;
+        buttons.push((hit, Area::new(right, y, ROUND_BUTTON, ROUND_BUTTON)));
+        right -= ITEM_GAP;
+    }
+    buttons.reverse();
+    y += ROUND_BUTTON + SECTION_GAP;
+
     let volume_icon = Area::new(inset, y, ROUND_BUTTON, ROUND_BUTTON);
     let slider_x = inset + ROUND_BUTTON + ITEM_GAP;
     let slider = Area::new(
@@ -106,22 +121,7 @@ pub fn layout(model: &Model, fonts: &Fonts) -> Layout {
     let bluetooth = Area::new(inset + tile_w + ITEM_GAP, y, tile_w, tile_h);
     y += tile_h + ITEM_GAP;
     let profile = Area::new(inset, y, content_w, tile_h);
-    y += tile_h + SECTION_GAP;
-
-    let power_row = Area::new(inset, y, content_w, ROUND_BUTTON);
-    let mut hits: Vec<Hit> = match model.confirming {
-        Some(_) => vec![Hit::Cancel, Hit::Confirm],
-        None => std::iter::once(Hit::Settings).chain((0..model.actions.len()).map(Hit::Action)).collect(),
-    };
-    let mut buttons = Vec::with_capacity(hits.len());
-    let mut right = inset + content_w;
-    while let Some(hit) = hits.pop() {
-        right -= ROUND_BUTTON;
-        buttons.push((hit, Area::new(right, y, ROUND_BUTTON, ROUND_BUTTON)));
-        right -= ITEM_GAP;
-    }
-    buttons.reverse();
-    y += ROUND_BUTTON + inset;
+    y += tile_h + inset;
 
     Layout { size: (CARD_WIDTH, y.ceil()), volume_icon, slider, wifi, bluetooth, profile, power_row, buttons }
 }

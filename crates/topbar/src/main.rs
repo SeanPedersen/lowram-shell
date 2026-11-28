@@ -9,6 +9,7 @@ mod clock;
 mod launch;
 mod menu_ui;
 mod preview;
+mod status;
 mod theme;
 mod tray;
 mod ui;

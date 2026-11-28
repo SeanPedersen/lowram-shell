@@ -15,9 +15,17 @@ pub const CLOCK_PART_GAP: f32 = 12.0;
 pub const POWER_BUTTON_SIZE: f32 = 28.0;
 pub const POWER_BUTTON_RIGHT_MARGIN: f32 = 8.0;
 pub const POWER_BUTTON_RADIUS: f32 = 8.0;
+pub const POWER_BUTTON_PADDING_X: f32 = 8.0;
+pub const POWER_ITEM_GAP: f32 = 10.0;
+pub const STATUS_ICON_GAP: f32 = 4.0;
+pub const STATUS_ICON_SIZE: u32 = 16;
+pub const STATUS_TEXT_SIZE: f32 = 14.0;
 pub const POWER_ICON_SIZE: u32 = 16;
 pub const POWER_ICON_NAME: &str = "system-shutdown-symbolic";
-pub const ICON_DIR: &str = "/usr/share/icons/Adwaita/symbolic/actions";
+pub const ICON_DIRS: [&str; 2] = [
+    "/usr/share/icons/Adwaita/symbolic/actions",
+    "/usr/share/icons/Adwaita/symbolic/status",
+];
 pub const POWER_MENU_COMMAND: &str = "system-menu";
 
 pub fn background() -> Color {
