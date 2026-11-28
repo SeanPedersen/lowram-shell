@@ -74,6 +74,12 @@ struct Window {
     shown_at: Instant,
 }
 
+/// Transparent fullscreen surface below the menu: a click on it (= outside the menu) dismisses the menu.
+struct Backdrop {
+    layer: LayerSurface,
+    pool: Option<SlotPool>,
+}
+
 struct App {
     registry_state: RegistryState,
     seat_state: SeatState,
@@ -91,6 +97,7 @@ struct App {
     keyboard: Option<wl_keyboard::WlKeyboard>,
     pointer: Option<ThemedPointer>,
     window: Option<Window>,
+    backdrop: Option<Backdrop>,
     scale: i32,
     visibility_generation: u64,
     osd: Option<Window>,
@@ -144,6 +151,7 @@ pub fn run(mode: StartMode) -> Result<(), String> {
         keyboard: None,
         pointer: None,
         window: None,
+        backdrop: None,
         scale: 1,
         visibility_generation: 0,
         osd: None,
@@ -199,6 +207,7 @@ impl App {
         self.model.reset_transient();
         let layout = ui::layout(&self.model, &self.fonts);
         let (width, height) = (layout.size.0 as u32, layout.size.1 as u32);
+        self.backdrop = Some(self.create_backdrop(qh));
         let surface = self.compositor.create_surface(qh);
         let layer = self.layer_shell.create_layer_surface(qh, surface, Layer::Overlay, Some("system-menu"), None);
         layer.set_anchor(Anchor::TOP | Anchor::RIGHT);
@@ -219,7 +228,36 @@ impl App {
         self.start_polling(self.visibility_generation);
     }
 
+    fn create_backdrop(&self, qh: &QueueHandle<App>) -> Backdrop {
+        let surface = self.compositor.create_surface(qh);
+        let layer = self.layer_shell.create_layer_surface(qh, surface, Layer::Overlay, Some("system-menu-backdrop"), None);
+        layer.set_anchor(Anchor::TOP | Anchor::BOTTOM | Anchor::LEFT | Anchor::RIGHT);
+        layer.set_exclusive_zone(-1);
+        layer.set_keyboard_interactivity(KeyboardInteractivity::None);
+        layer.set_size(0, 0);
+        layer.commit();
+        Backdrop { layer, pool: None }
+    }
+
+    /// Attaches a fully transparent buffer of the configured size; untouched shm pages stay unallocated.
+    fn present_backdrop(&mut self, width: u32, height: u32) {
+        let Some(backdrop) = self.backdrop.as_mut() else { return };
+        let (width, height) = (width as i32, height as i32);
+        let Ok(mut pool) = SlotPool::new((width * height) as usize * BYTES_PER_PIXEL, &self.shm) else { return };
+        let Ok((buffer, _)) = pool.create_buffer(width, height, width * 4, wl_shm::Format::Argb8888) else { return };
+        let surface = backdrop.layer.wl_surface();
+        surface.damage_buffer(0, 0, width, height);
+        let _ = buffer.attach_to(surface);
+        backdrop.layer.commit();
+        backdrop.pool = Some(pool);
+    }
+
+    fn is_backdrop_surface(&self, surface: &wl_surface::WlSurface) -> bool {
+        self.backdrop.as_ref().is_some_and(|backdrop| backdrop.layer.wl_surface() == surface)
+    }
+
     fn hide(&mut self) {
+        self.backdrop = None;
         self.window = None;
         self.icons.clear();
     }
@@ -492,13 +530,20 @@ impl App {
 
 impl LayerShellHandler for App {
     fn closed(&mut self, _: &Connection, _: &QueueHandle<Self>, layer: &LayerSurface) {
+        if self.is_backdrop_surface(layer.wl_surface()) {
+            return self.hide();
+        }
         match self.is_osd_surface(layer) {
             true => self.hide_osd(),
             false => self.hide(),
         }
     }
 
-    fn configure(&mut self, _: &Connection, _: &QueueHandle<Self>, layer: &LayerSurface, _: LayerSurfaceConfigure, _: u32) {
+    fn configure(&mut self, _: &Connection, _: &QueueHandle<Self>, layer: &LayerSurface, configure: LayerSurfaceConfigure, _: u32) {
+        if self.is_backdrop_surface(layer.wl_surface()) {
+            let (width, height) = configure.new_size;
+            return self.present_backdrop(width, height);
+        }
         if self.is_osd_surface(layer) {
             if let Some(window) = self.osd.as_mut() {
                 window.configured = true;
@@ -563,6 +608,12 @@ impl KeyboardHandler for App {
 impl PointerHandler for App {
     fn pointer_frame(&mut self, connection: &Connection, _: &QueueHandle<Self>, _: &wl_pointer::WlPointer, events: &[PointerEvent]) {
         for event in events {
+            if self.is_backdrop_surface(&event.surface) {
+                if matches!(event.kind, PointerEventKind::Press { .. }) {
+                    self.hide();
+                }
+                continue;
+            }
             let (x, y) = (event.position.0 as f32, event.position.1 as f32);
             match event.kind {
                 PointerEventKind::Enter { .. } => {

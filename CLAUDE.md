@@ -27,7 +27,7 @@ Low-RAM Rust replacements for GTK/Python/Qt shell components on labwc (wlroots).
 - `system-menu --preload` start resident and hidden (login); `system-menu` toggles (starts visible if none is running).
 - `system-menu --dump out.png` renders the popover offscreen at 2x for visual checks (no screenshot tool on this machine).
 - `system-menu --volume raise|lower|mute` (labwc media keys in `rc.xml`): the resident instance runs wpctl (5% steps, capped at 100%, raise unmutes), then shows a click-through overlay pill for 1.5 s (second layer surface, freed on hide). Without a resident instance it only changes the volume. `--dump-osd out.png` renders the OSD offscreen.
-- The surface, shm pool and icon cache exist only while visible; hiding frees them.
+- The surface, shm pool and icon cache exist only while visible; hiding frees them. A transparent fullscreen backdrop layer surface sits below the popover while visible; any click on it (outside the menu) hides the menu.
 
 - `topbar` runs once per session (autostart); single-instance lock in `$XDG_RUNTIME_DIR/lowram-topbar.lock`. `bartext "text"` updates the left text immediately (inotify).
 
