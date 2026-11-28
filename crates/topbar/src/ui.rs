@@ -29,6 +29,8 @@ pub struct Layout {
     pub time_x: f32,
     pub date_x: f32,
     pub power: Area,
+    /// Click target of the power button: extends to the right screen edge and the full bar height.
+    pub power_hit: Area,
     /// Left edges of the power button contents (`None` when that part is not shown).
     pub wifi_x: Option<f32>,
     pub battery_x: Option<f32>,
@@ -64,6 +66,7 @@ pub fn layout(width: f32, fonts: &Fonts, clock: &ClockText, status: &Status, tra
         time_x,
         date_x: time_x + time_width + CLOCK_PART_GAP,
         power: Area::new(power_x, power_y, power_width, POWER_BUTTON_SIZE),
+        power_hit: Area::new(power_x, 0.0, width - power_x, BAR_HEIGHT as f32),
         wifi_x: (wifi_width > 0.0).then_some(content_x),
         battery_x: (battery_width > 0.0).then_some(battery_x),
         battery_text_x: battery_x + icon + STATUS_ICON_GAP,
@@ -74,7 +77,7 @@ pub fn layout(width: f32, fonts: &Fonts, clock: &ClockText, status: &Status, tra
 
 impl Layout {
     pub fn hit_test(&self, x: f32, y: f32) -> Option<Target> {
-        if self.power.contains(x, y) {
+        if self.power_hit.contains(x, y) {
             return Some(Target::Power);
         }
         if let Some(index) = self.tray.iter().position(|slot| slot.contains(x, y)) {

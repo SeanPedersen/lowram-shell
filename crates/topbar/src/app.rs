@@ -430,7 +430,7 @@ impl App {
         let Some(slot) = self.layout().tray.get(index).copied() else { return };
         let key = item.key.clone();
         let (x, y) = (slot.center_x() as i32, BAR_HEIGHT as i32);
-        let wants_menu = button == BTN_RIGHT || item.menu_only;
+        let wants_menu = button == BTN_RIGHT;
         match (wants_menu, item.has_menu) {
             (true, true) => {
                 self.pending_menu_anchor = slot.center_x();
