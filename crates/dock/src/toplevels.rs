@@ -1,11 +1,10 @@
 //! Window tracking state from wlr-foreign-toplevel-management.
+//! The protocol carries no window geometry, so "covering" is derived from states alone: any open window makes the dock autohide.
 
 use smithay_client_toolkit::reexports::protocols_wlr::foreign_toplevel::v1::client::zwlr_foreign_toplevel_handle_v1::ZwlrForeignToplevelHandleV1;
 
-const STATE_MAXIMIZED: u32 = 0;
 const STATE_MINIMIZED: u32 = 1;
 const STATE_ACTIVATED: u32 = 2;
-const STATE_FULLSCREEN: u32 = 3;
 
 pub struct Toplevel {
     pub handle: ZwlrForeignToplevelHandleV1,
@@ -42,12 +41,12 @@ impl Toplevel {
         self.states.contains(&STATE_ACTIVATED)
     }
 
-    pub fn covers_screen(&self) -> bool {
-        let large = self.states.contains(&STATE_MAXIMIZED) || self.states.contains(&STATE_FULLSCREEN);
-        self.done && large && !self.is_minimized()
+    /// Any open, non-minimized window makes the dock autohide (no window geometry to test overlap).
+    pub fn hides_dock(&self) -> bool {
+        self.done && !self.is_minimized()
     }
 }
 
-pub fn any_covering(toplevels: &[Toplevel]) -> bool {
-    toplevels.iter().any(Toplevel::covers_screen)
+pub fn any_window_open(toplevels: &[Toplevel]) -> bool {
+    toplevels.iter().any(Toplevel::hides_dock)
 }

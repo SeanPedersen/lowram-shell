@@ -1,7 +1,7 @@
 //! Dock layout, hit-testing and painting. Pure of Wayland: renders to a `Pixmap`.
 
 use crate::theme::*;
-use gfx::draw::{fill_rounded, with_alpha};
+use gfx::draw::{fill_rounded, stroke_rounded, with_alpha};
 use gfx::icons::blit;
 use gfx::{Area, Fonts, Pixmap, Weight};
 
@@ -77,9 +77,10 @@ pub fn paint(
     scale: f32,
 ) {
     pm.fill(tiny_skia::Color::TRANSPARENT);
-    // Extended below the buffer so only the top corners are rounded.
-    let body = Area::new(0.0, 0.0, layout.size.0, layout.size.1 + DOCK_RADIUS);
-    fill_rounded(pm, body.scaled(scale), DOCK_RADIUS * scale, dock_background());
+    let body = Area::new(0.0, 0.0, layout.size.0, layout.size.1).scaled(scale);
+    fill_rounded(pm, body, DOCK_RADIUS * scale, dock_background());
+    let border = DOCK_BORDER_WIDTH * scale;
+    stroke_rounded(pm, body.inset(border / 2.0), DOCK_RADIUS * scale, border, dock_border());
 
     for (index, (area, view)) in layout.items.iter().zip(views).enumerate() {
         if hover == Some(index) {

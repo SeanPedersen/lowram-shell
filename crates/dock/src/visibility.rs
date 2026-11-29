@@ -1,7 +1,8 @@
 //! Dock visibility state machine (intellihide + hover reveal), free of Wayland.
 //!
-//! The dock is always shown while no window covers the screen. While one does, it hides and only
-//! a hover on the bottom-edge strip reveals it; it hides again shortly after the pointer leaves.
+//! Autohide: the dock stays shown only while no window is open (or all are minimized). Otherwise
+//! only a hover on the bottom-edge strip reveals it; it hides again shortly after the pointer
+//! leaves, or at once after a click on the dock focused a window.
 
 #[derive(Default)]
 pub struct Visibility {
@@ -24,6 +25,12 @@ impl Visibility {
 
     pub fn reveal(&mut self) {
         self.revealed = true;
+    }
+
+    /// Hides a revealed dock right away (the pointer may still be on it).
+    pub fn dismiss(&mut self) {
+        self.revealed = false;
+        self.pointer_inside_dock = false;
     }
 
     pub fn pointer_entered_dock(&mut self) {
@@ -63,6 +70,16 @@ mod tests {
         assert!(state.dock_visible());
         state.pointer_left_dock();
         state.hide_if_pointer_away();
+        assert!(!state.dock_visible());
+    }
+
+    #[test]
+    fn dismiss_hides_revealed_dock_even_with_pointer_on_it() {
+        let mut state = Visibility::default();
+        state.set_covered(true);
+        state.reveal();
+        state.pointer_entered_dock();
+        state.dismiss();
         assert!(!state.dock_visible());
     }
 

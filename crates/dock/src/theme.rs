@@ -9,10 +9,13 @@ pub fn icon_size() -> u32 {
 }
 
 pub const DEFAULT_ICON_SIZE: u32 = 52;
-pub const DOCK_RADIUS: f32 = 18.0;
+pub const DOCK_RADIUS: f32 = 20.0;
+/// Space between the floating dock and the bottom screen edge.
+pub const DOCK_FLOAT_GAP: f32 = 8.0;
+pub const DOCK_BORDER_WIDTH: f32 = 1.0;
 pub const DOCK_PADDING_X: f32 = 10.0;
-pub const DOCK_PADDING_TOP: f32 = 4.0;
-pub const DOCK_PADDING_BOTTOM: f32 = 4.0;
+pub const DOCK_PADDING_TOP: f32 = 5.0;
+pub const DOCK_PADDING_BOTTOM: f32 = 3.0;
 pub const ITEM_PADDING_X: f32 = 3.0;
 pub const ITEM_PADDING_TOP: f32 = 2.0;
 pub const ITEM_PADDING_BOTTOM: f32 = 10.0;
@@ -62,6 +65,10 @@ pub const FALLBACK_LETTER_SIZE: f32 = 22.0;
 
 pub fn dock_background() -> Color {
     rgba(28, 28, 30, 0.82)
+}
+/// Hairline that separates the floating dock from whatever is behind it.
+pub fn dock_border() -> Color {
+    rgba(255, 255, 255, 0.10)
 }
 pub fn item_hover() -> Color {
     rgba(255, 255, 255, 0.07)

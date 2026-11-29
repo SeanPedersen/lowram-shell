@@ -51,6 +51,12 @@ const POOL_BUFFER_COUNT: usize = 2;
 const STARTUP_ROUNDTRIPS: usize = 3;
 const NEARLY_TRANSPARENT_ALPHA: u8 = 1;
 
+/// Where a layer surface sits, as margins from the bottom (and left) output edges.
+enum Placement {
+    BottomCenter { bottom: i32 },
+    BottomLeft { bottom: i32, left: i32 },
+}
+
 struct Surface {
     layer: LayerSurface,
     pool: SlotPool,
@@ -224,7 +230,7 @@ impl App {
 
     fn on_toplevels_changed(&mut self) {
         self.items = items::assign_windows(&self.favorites, &self.toplevels, &self.index);
-        self.visibility.set_covered(toplevels::any_covering(&self.toplevels));
+        self.visibility.set_covered(toplevels::any_window_open(&self.toplevels));
         self.sync_surfaces();
         self.resize_dock_if_needed();
         self.draw_dock();
@@ -265,16 +271,18 @@ impl App {
         (layout.size.0.ceil() as u32, layout.size.1.ceil() as u32)
     }
 
-    /// `placement` = (bottom, left) margins to float at a spot; `None` centers on the bottom edge.
-    fn create_surface(&self, layer: Layer, namespace: &str, size: (u32, u32), pixel_scale: i32, placement: Option<(i32, i32)>) -> Option<Surface> {
+    fn create_surface(&self, layer: Layer, namespace: &str, size: (u32, u32), pixel_scale: i32, placement: Placement) -> Option<Surface> {
         let wl_surface = self.compositor.create_surface(&self.qh);
         let layer_surface = self.layer_shell.create_layer_surface(&self.qh, wl_surface, layer, Some(namespace), None);
         match placement {
-            Some((bottom, left)) => {
+            Placement::BottomLeft { bottom, left } => {
                 layer_surface.set_anchor(Anchor::BOTTOM | Anchor::LEFT);
                 layer_surface.set_margin(0, 0, bottom, left);
             }
-            None => layer_surface.set_anchor(Anchor::BOTTOM),
+            Placement::BottomCenter { bottom } => {
+                layer_surface.set_anchor(Anchor::BOTTOM);
+                layer_surface.set_margin(0, 0, bottom, 0);
+            }
         }
         layer_surface.set_exclusive_zone(0);
         layer_surface.set_keyboard_interactivity(KeyboardInteractivity::None);
@@ -286,14 +294,14 @@ impl App {
     }
 
     fn create_dock(&mut self) {
-        self.dock = self.create_surface(Layer::Top, "dock", self.dock_logical_size(), self.scale, None);
+        self.dock = self.create_surface(Layer::Top, "dock", self.dock_logical_size(), self.scale, Placement::BottomCenter { bottom: DOCK_FLOAT_GAP as i32 });
         if self.visibility_revealed_by_hover() {
             self.after(REVEAL_SAFETY_MS, App::hide_if_pointer_away);
         }
     }
 
     fn visibility_revealed_by_hover(&self) -> bool {
-        toplevels::any_covering(&self.toplevels)
+        toplevels::any_window_open(&self.toplevels)
     }
 
     fn output_width(&self) -> u32 {
@@ -303,7 +311,7 @@ impl App {
 
     fn create_hotspot(&mut self) {
         let size = (self.output_width() * HOTSPOT_WIDTH_PERCENT / 100, HOTSPOT_HEIGHT);
-        self.hotspot = self.create_surface(Layer::Top, "dock-hotspot", size, 1, None);
+        self.hotspot = self.create_surface(Layer::Top, "dock-hotspot", size, 1, Placement::BottomCenter { bottom: 0 });
     }
 
     fn resize_dock_if_needed(&mut self) {
@@ -464,23 +472,23 @@ impl App {
         let layout = window_list::layout(&self.fonts, &self.item_titles(item));
         let size = (layout.size.0.ceil() as u32, layout.size.1.ceil() as u32);
         let Some(placement) = self.popup_placement(item_id, size.0) else { return };
-        let Some(surface) = self.create_surface(Layer::Top, "dock-windows", size, self.scale, Some(placement)) else {
+        let Some(surface) = self.create_surface(Layer::Top, "dock-windows", size, self.scale, placement) else {
             return;
         };
         self.list = Some(WindowList { surface, item_id: item_id.to_owned(), layout, hover: None, pressed: None });
         self.draw_dock();
     }
 
-    /// (bottom, left) margins for a popup of `width` centered above the item, kept on screen.
-    fn popup_placement(&self, item_id: &str, width: u32) -> Option<(i32, i32)> {
+    /// A popup of `width` centered above the item, kept on screen.
+    fn popup_placement(&self, item_id: &str, width: u32) -> Option<Placement> {
         let dock_layout = ui::layout(self.items.len());
         let position = self.items.iter().position(|candidate| candidate.id == item_id)?;
         let dock_left = (self.output_width() as f32 - dock_layout.size.0) / 2.0;
         let item_center = dock_left + dock_layout.items[position].center_x();
         let max_left = (self.output_width() as f32 - width as f32 - LIST_EDGE_MARGIN).max(LIST_EDGE_MARGIN);
         let left = (item_center - width as f32 / 2.0).clamp(LIST_EDGE_MARGIN, max_left);
-        let bottom = dock_layout.size.1 + LIST_GAP_ABOVE_DOCK;
-        Some((bottom as i32, left as i32))
+        let bottom = DOCK_FLOAT_GAP + dock_layout.size.1 + LIST_GAP_ABOVE_DOCK;
+        Some(Placement::BottomLeft { bottom: bottom as i32, left: left as i32 })
     }
 
     /// Keeps an open list in sync with window changes (titles, focus, closed windows).
@@ -539,6 +547,9 @@ impl App {
             toplevel.handle.unset_minimized();
         }
         toplevel.handle.activate(seat);
+        // Switching between windows keeps `covered` true, so no transition would hide the revealed dock.
+        self.visibility.dismiss();
+        self.sync_surfaces();
     }
 
     fn list_pointer(&mut self, connection: &Connection, event: &PointerEvent) {
@@ -613,7 +624,7 @@ impl App {
         let layout = menu::layout(&self.fonts, &labels);
         let size = (layout.size.0.ceil() as u32, layout.size.1.ceil() as u32);
         let Some(placement) = self.popup_placement(&item_id, size.0) else { return };
-        let Some(surface) = self.create_surface(Layer::Top, "dock-menu", size, self.scale, Some(placement)) else { return };
+        let Some(surface) = self.create_surface(Layer::Top, "dock-menu", size, self.scale, placement) else { return };
         self.menu = Some(ContextMenu { surface, item_id, actions, layout, hover: None });
     }
 
