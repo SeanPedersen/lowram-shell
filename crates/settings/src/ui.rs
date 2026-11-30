@@ -20,6 +20,7 @@ pub struct RowLayout {
     pub area: Area,
     pub buttons: Vec<(usize, Area)>,
     pub info: Option<Area>,
+    pub switch: Option<Area>,
     pub reveal: Option<Area>,
     pub copy: Option<Area>,
     pub prompt: Option<PromptLayout>,
@@ -30,6 +31,8 @@ pub struct Layout {
     pub sidebar_items: Vec<(Page, Area)>,
     pub header: Area,
     pub toggle: Area,
+    /// False on pages without a radio switch (the toggle area is then unused).
+    pub has_toggle: bool,
     pub scan: Area,
     pub viewport: Area,
     pub footer: Area,
@@ -42,7 +45,7 @@ impl Layout {
         if let Some((page, _)) = self.sidebar_items.iter().find(|(_, area)| area.contains(x, y)) {
             return Some(Hit::Page(*page));
         }
-        if self.toggle.contains(x, y) {
+        if self.has_toggle && self.toggle.contains(x, y) {
             return Some(Hit::Toggle);
         }
         if self.scan.contains(x, y) {
@@ -76,6 +79,9 @@ impl RowLayout {
         }
         if self.reveal.is_some_and(|reveal| reveal.contains(x, y)) {
             return Some(Hit::Reveal(self.index));
+        }
+        if self.switch.is_some_and(|switch| switch.contains(x, y)) {
+            return Some(Hit::RowSwitch(self.index));
         }
         if self.info.is_some_and(|info| info.contains(x, y)) {
             return Some(Hit::Info(self.index));
@@ -156,9 +162,17 @@ fn layout_info(row: &Row, area: Area) -> Option<Area> {
     Some(Area::new(x, area.y + (ROW_HEIGHT - INFO_BUTTON) / 2.0, INFO_BUTTON, INFO_BUTTON))
 }
 
-fn layout_buttons(row: &Row, area: Area, info: Option<Area>, fonts: &Fonts) -> Vec<(usize, Area)> {
+/// Row switch, left of the info chevron.
+fn layout_switch(row: &Row, area: Area, info: Option<Area>) -> Option<Area> {
+    row.switch.as_ref()?;
+    let right = info.map_or(area.x + area.w - ROW_PADDING_X, |info| info.x - BUTTON_GAP);
+    Some(Area::new(right - SWITCH_WIDTH, area.y + (ROW_HEIGHT - SWITCH_HEIGHT) / 2.0, SWITCH_WIDTH, SWITCH_HEIGHT))
+}
+
+/// Buttons right-aligned before the switch / info chevron (whichever is leftmost).
+fn layout_buttons(row: &Row, area: Area, trailing: Option<Area>, fonts: &Fonts) -> Vec<(usize, Area)> {
     let y = area.y + (ROW_HEIGHT - BUTTON_HEIGHT) / 2.0;
-    let mut right = info.map_or(area.x + area.w - ROW_PADDING_X, |info| info.x - BUTTON_GAP);
+    let mut right = trailing.map_or(area.x + area.w - ROW_PADDING_X, |control| control.x - BUTTON_GAP);
     let mut placed: Vec<(usize, Area)> = row
         .buttons
         .iter()
@@ -191,8 +205,10 @@ pub fn layout(model: &Model, rows: &[Row], size: (f32, f32), fonts: &Fonts) -> L
     let content_w = (width - content_x - CONTENT_PADDING).max(0.0);
     let header = Area::new(SIDEBAR_WIDTH, 0.0, width - SIDEBAR_WIDTH, HEADER_HEIGHT);
     let toggle_y = (HEADER_HEIGHT - SWITCH_HEIGHT) / 2.0;
+    let has_toggle = model.page.has_radio();
     let toggle = Area::new(content_x + content_w - SWITCH_WIDTH, toggle_y, SWITCH_WIDTH, SWITCH_HEIGHT);
-    let scan = Area::new(toggle.x - BUTTON_GAP - ICON_BUTTON, (HEADER_HEIGHT - ICON_BUTTON) / 2.0, ICON_BUTTON, ICON_BUTTON);
+    let scan_right = if has_toggle { toggle.x - BUTTON_GAP } else { content_x + content_w };
+    let scan = Area::new(scan_right - ICON_BUTTON, (HEADER_HEIGHT - ICON_BUTTON) / 2.0, ICON_BUTTON, ICON_BUTTON);
     let footer = Area::new(SIDEBAR_WIDTH, height - FOOTER_HEIGHT, width - SIDEBAR_WIDTH, FOOTER_HEIGHT);
     let viewport = Area::new(SIDEBAR_WIDTH, HEADER_HEIGHT, width - SIDEBAR_WIDTH, footer.y - HEADER_HEIGHT);
 
@@ -206,12 +222,14 @@ pub fn layout(model: &Model, rows: &[Row], size: (f32, f32), fonts: &Fonts) -> L
         let area = Area::new(content_x, y, content_w, row_h);
         y += row_h + ROW_GAP;
         let info = layout_info(row, area).filter(|_| row.kind == RowKind::Item);
+        let switch = layout_switch(row, area, info);
         let (reveal, copy) = split_reveal(expanded.then(|| reveal_area(row, area, fonts)).flatten(), model.revealed_for(&row.key).is_some(), fonts);
         placed.push(RowLayout {
             index,
             area,
-            buttons: layout_buttons(row, area, info, fonts),
+            buttons: layout_buttons(row, area, switch.or(info), fonts),
             info,
+            switch,
             reveal,
             copy,
             prompt: prompt_open.then(|| layout_prompt(area, fonts)),
@@ -219,7 +237,7 @@ pub fn layout(model: &Model, rows: &[Row], size: (f32, f32), fonts: &Fonts) -> L
     }
     let content_height = y + scroll - HEADER_HEIGHT;
     let max_scroll = (content_height - viewport.h).max(0.0);
-    Layout { size, sidebar_items, header, toggle, scan, viewport, footer, rows: placed, max_scroll }
+    Layout { size, sidebar_items, header, toggle, has_toggle, scan, viewport, footer, rows: placed, max_scroll }
 }
 
 pub struct Painter<'a> {
@@ -276,9 +294,8 @@ fn paint_sidebar(p: &mut Painter, model: &Model, layout: &Layout) {
     }
 }
 
-fn paint_switch(p: &mut Painter, model: &Model, area: Area) {
-    let on = model.radio_enabled();
-    let track = match (on, model.hover == Some(Hit::Toggle)) {
+fn paint_switch(p: &mut Painter, area: Area, on: bool, hovered: bool) {
+    let track = match (on, hovered) {
         (true, true) => accent_hover(),
         (true, false) => accent(),
         (false, true) => control_hover(),
@@ -300,7 +317,9 @@ fn paint_header(p: &mut Painter, model: &Model, layout: &Layout) {
         p.shape(layout.scan, PILL_RADIUS, background);
         p.icon("view-refresh-symbolic", layout.scan.center_x(), layout.scan.center_y(), text());
     }
-    paint_switch(p, model, layout.toggle);
+    if layout.has_toggle {
+        paint_switch(p, layout.toggle, model.radio_enabled(), model.hover == Some(Hit::Toggle));
+    }
 }
 
 fn paint_footer(p: &mut Painter, model: &Model, layout: &Layout) {
@@ -358,7 +377,7 @@ fn paint_item(p: &mut Painter, model: &Model, row: &Row, placed: &RowLayout) {
     p.icon(row.icon, area.x + ROW_PADDING_X + ICON_SIZE / 2.0, center_y, text());
     let text_x = area.x + ROW_PADDING_X + ICON_SIZE + ICON_TEXT_GAP;
     let right_edge = area.x + area.w - ROW_PADDING_X;
-    let controls_left = placed.buttons.first().map(|(_, button)| button.x).or(placed.info.map(|info| info.x)).unwrap_or(right_edge);
+    let controls_left = placed.buttons.first().map(|(_, button)| button.x).or(placed.switch.map(|switch| switch.x)).or(placed.info.map(|info| info.x)).unwrap_or(right_edge);
     let max_width = controls_left - BUTTON_GAP - text_x;
     let detail_size = FONT_SIZE * DETAIL_FONT_SCALE;
     let stack = p.fonts.line_height(Weight::Bold, FONT_SIZE) + p.fonts.line_height(Weight::Regular, detail_size);
@@ -372,6 +391,9 @@ fn paint_item(p: &mut Painter, model: &Model, row: &Row, placed: &RowLayout) {
     for (index, button_area) in &placed.buttons {
         let hit = Hit::Button(placed.index, *index);
         paint_button(p, model, hit, *button_area, row.buttons[*index].label, false);
+    }
+    if let (Some(area), Some(switch)) = (placed.switch, &row.switch) {
+        paint_switch(p, area, switch.on, model.hover == Some(Hit::RowSwitch(placed.index)));
     }
     if let Some(info) = placed.info {
         paint_info_button(p, model, Hit::Info(placed.index), info, expanded);

@@ -1,5 +1,6 @@
 //! Settings state, the row model derived from it, and text-field editing. Pure: no Wayland, no I/O.
 
+use crate::autostart::{AutostartState, Entry, Source};
 use crate::bluetooth::{BluetoothState, Device};
 use crate::wifi::{Network, WifiState};
 
@@ -7,15 +8,17 @@ use crate::wifi::{Network, WifiState};
 pub enum Page {
     Wifi,
     Bluetooth,
+    Autostart,
 }
 
-pub const PAGES: [Page; 2] = [Page::Wifi, Page::Bluetooth];
+pub const PAGES: [Page; 3] = [Page::Wifi, Page::Bluetooth, Page::Autostart];
 
 impl Page {
     pub fn title(self) -> &'static str {
         match self {
             Page::Wifi => "Wi-Fi",
             Page::Bluetooth => "Bluetooth",
+            Page::Autostart => "Auto-Start",
         }
     }
 
@@ -23,7 +26,13 @@ impl Page {
         match self {
             Page::Wifi => "network-wireless-symbolic",
             Page::Bluetooth => "bluetooth-active-symbolic",
+            Page::Autostart => "system-run-symbolic",
         }
+    }
+
+    /// Pages with an on/off switch in the header and a background scan.
+    pub fn has_radio(self) -> bool {
+        self != Page::Autostart
     }
 
     pub fn index(self) -> usize {
@@ -41,11 +50,21 @@ pub enum Command {
     BluetoothDisconnect(String),
     BluetoothPair(String),
     BluetoothRemove(String),
+    AutostartSetEnabled { source: Source, id: String, name: String, enabled: bool },
+    UnitStart(String),
+    UnitStop(String),
 }
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct RowButton {
     pub label: &'static str,
+    pub command: Command,
+}
+
+/// On/off switch at the right end of a row.
+#[derive(Clone, Debug, PartialEq)]
+pub struct RowSwitch {
+    pub on: bool,
     pub command: Command,
 }
 
@@ -70,6 +89,7 @@ pub struct Row {
     pub highlighted: bool,
     pub primary: Option<Command>,
     pub buttons: Vec<RowButton>,
+    pub switch: Option<RowSwitch>,
 }
 
 impl Row {
@@ -85,6 +105,7 @@ impl Row {
             highlighted: false,
             primary: None,
             buttons: Vec::new(),
+            switch: None,
         }
     }
 }
@@ -97,6 +118,7 @@ pub enum Hit {
     Row(usize),
     Button(usize, usize),
     Info(usize),
+    RowSwitch(usize),
     Reveal(usize),
     Copy(usize),
     PromptField,
@@ -120,6 +142,9 @@ pub struct Model {
     pub page: Page,
     pub wifi: Option<WifiState>,
     pub bluetooth: Option<BluetoothState>,
+    pub autostart: Option<AutostartState>,
+    /// systemd units listed this session; they stay listed after being disabled.
+    pub listed_units: Vec<String>,
     pub scroll: [f32; PAGES.len()],
     pub scanning: [bool; PAGES.len()],
     pub prompt: Option<Prompt>,
@@ -138,6 +163,8 @@ impl Model {
             page,
             wifi: None,
             bluetooth: None,
+            autostart: None,
+            listed_units: Vec::new(),
             scroll: [0.0; PAGES.len()],
             scanning: [false; PAGES.len()],
             prompt: None,
@@ -162,10 +189,12 @@ impl Model {
         self.expanded = if self.expanded.as_deref() == Some(key) { None } else { Some(key.to_owned()) };
     }
 
+    /// Pages without a radio count as always on.
     pub fn radio_enabled(&self) -> bool {
         match self.page {
             Page::Wifi => self.wifi.as_ref().is_some_and(|wifi| wifi.enabled),
             Page::Bluetooth => self.bluetooth.as_ref().is_some_and(|bluetooth| bluetooth.powered),
+            Page::Autostart => true,
         }
     }
 
@@ -173,6 +202,7 @@ impl Model {
         match self.page {
             Page::Wifi => self.wifi.is_some(),
             Page::Bluetooth => self.bluetooth.is_some(),
+            Page::Autostart => self.autostart.is_some(),
         }
     }
 
@@ -180,7 +210,19 @@ impl Model {
         match self.page {
             Page::Wifi => self.wifi.as_ref().map(wifi_rows).unwrap_or_default(),
             Page::Bluetooth => self.bluetooth.as_ref().map(bluetooth_rows).unwrap_or_default(),
+            Page::Autostart => self.autostart.as_ref().map(|state| autostart_rows(state, &self.listed_units)).unwrap_or_default(),
         }
+    }
+
+    /// Stores fresh autostart state and remembers which systemd units are listed.
+    pub fn set_autostart(&mut self, state: AutostartState) {
+        let shown = state.entries.iter().filter(|entry| entry.source == Source::Systemd && (entry.enabled || entry.user_defined));
+        for entry in shown {
+            if !self.listed_units.contains(&entry.id) {
+                self.listed_units.push(entry.id.clone());
+            }
+        }
+        self.autostart = Some(state);
     }
 
     pub fn empty_message(&self) -> Option<&'static str> {
@@ -192,6 +234,7 @@ impl Model {
             (Page::Bluetooth, false) => Some("Bluetooth is turned off"),
             (Page::Wifi, true) => Some("No networks found"),
             (Page::Bluetooth, true) => Some("No devices found. Press the refresh button to scan."),
+            (Page::Autostart, _) => Some("Nothing starts automatically"),
         }
         .filter(|_| self.rows().is_empty())
     }
@@ -272,6 +315,7 @@ fn wifi_row(network: &Network) -> Row {
         highlighted: network.connected,
         primary,
         buttons,
+        switch: None,
     }
 }
 
@@ -347,6 +391,95 @@ fn bluetooth_row(device: &Device) -> Row {
         highlighted: device.connected,
         primary,
         buttons,
+        switch: None,
+    }
+}
+
+const XDG_INACTIVE_NOTE: &str = "not run in this session";
+
+fn source_title(source: Source) -> &'static str {
+    match source {
+        Source::Labwc => "labwc autostart",
+        Source::Systemd => "systemd user units",
+        Source::Xdg => "XDG autostart",
+    }
+}
+
+fn source_icon(source: Source) -> &'static str {
+    match source {
+        Source::Systemd => "applications-system-symbolic",
+        Source::Labwc | Source::Xdg => "application-x-executable-symbolic",
+    }
+}
+
+/// Grouped by source; systemd lists enabled, user-defined and already-listed units only
+/// (packages ship dozens of disabled units that are not autostart candidates).
+fn autostart_rows(state: &AutostartState, listed_units: &[String]) -> Vec<Row> {
+    let shown = |entry: &&Entry| entry.source != Source::Systemd || entry.enabled || entry.user_defined || listed_units.contains(&entry.id);
+    let xdg_title = if state.xdg_active { source_title(Source::Xdg).to_owned() } else { format!("{} · {XDG_INACTIVE_NOTE}", source_title(Source::Xdg)) };
+    let mut rows = Vec::new();
+    for (source, title) in [(Source::Labwc, source_title(Source::Labwc).to_owned()), (Source::Systemd, source_title(Source::Systemd).to_owned()), (Source::Xdg, xdg_title)] {
+        let entries: Vec<&Entry> = state.entries.iter().filter(|entry| entry.source == source).filter(shown).collect();
+        if entries.is_empty() {
+            continue;
+        }
+        rows.push(Row::section(&title));
+        rows.extend(entries.into_iter().map(autostart_row));
+    }
+    rows
+}
+
+fn running_label(entry: &Entry) -> String {
+    match (entry.source, entry.running) {
+        (Source::Systemd, _) => capitalized(&entry.unit_state),
+        (_, true) => "Running".to_owned(),
+        (_, false) => "Not running".to_owned(),
+    }
+}
+
+fn capitalized(text: &str) -> String {
+    let mut chars = text.chars();
+    chars.next().map(|first| first.to_uppercase().chain(chars).collect()).unwrap_or_default()
+}
+
+fn autostart_details(entry: &Entry) -> Vec<(String, String)> {
+    let command_label = if entry.source == Source::Systemd { "Unit" } else { "Command" };
+    let mut details = vec![pair("Source", source_title(entry.source)), pair(command_label, entry.command.as_str())];
+    if !entry.description.is_empty() {
+        details.push(pair("Description", entry.description.as_str()));
+    }
+    details.push(pair("Starts at login", if entry.enabled { "Yes" } else { "No" }));
+    details.push(pair("State", running_label(entry)));
+    if let Some(restriction) = &entry.desktop_restriction {
+        details.push(pair("Desktop", restriction.as_str()));
+    }
+    if !entry.path.is_empty() {
+        details.push(pair("File", entry.path.as_str()));
+    }
+    details
+}
+
+fn autostart_row(entry: &Entry) -> Row {
+    let summary = if entry.description.is_empty() { &entry.command } else { &entry.description };
+    let detail = [Some(running_label(entry)), entry.desktop_restriction.clone(), Some(summary.clone())].into_iter().flatten().collect::<Vec<_>>().join(" · ");
+    let buttons = match (entry.source, entry.running) {
+        (Source::Systemd, true) => vec![RowButton { label: "Stop", command: Command::UnitStop(entry.id.clone()) }],
+        (Source::Systemd, false) => vec![RowButton { label: "Start", command: Command::UnitStart(entry.id.clone()) }],
+        _ => Vec::new(),
+    };
+    let toggle = Command::AutostartSetEnabled { source: entry.source, id: entry.id.clone(), name: entry.name.clone(), enabled: !entry.enabled };
+    Row {
+        kind: RowKind::Item,
+        key: format!("{:?}:{}", entry.source, entry.id),
+        icon: source_icon(entry.source),
+        title: entry.name.clone(),
+        detail,
+        details: autostart_details(entry),
+        reveals_password: false,
+        highlighted: false,
+        primary: None,
+        buttons,
+        switch: Some(RowSwitch { on: entry.enabled, command: toggle }),
     }
 }
 
@@ -413,6 +546,30 @@ mod tests {
         assert_eq!(model.expanded.as_deref(), Some("b"));
         model.toggle_expanded("b");
         assert_eq!(model.expanded, None);
+    }
+
+    #[test]
+    fn autostart_keeps_disabled_units_only_once_listed() {
+        let entry = |source, id: &str, enabled| Entry {
+            source,
+            id: id.to_owned(),
+            name: id.to_owned(),
+            command: id.to_owned(),
+            description: String::new(),
+            path: String::new(),
+            enabled,
+            running: false,
+            unit_state: "inactive".to_owned(),
+            desktop_restriction: None,
+            user_defined: false,
+        };
+        let state = AutostartState {
+            entries: vec![entry(Source::Labwc, "dock", false), entry(Source::Systemd, "a.service", false), entry(Source::Systemd, "b.service", true)],
+            xdg_active: false,
+        };
+        let titles = |listed: &[String]| autostart_rows(&state, listed).into_iter().map(|row| row.title).collect::<Vec<_>>();
+        assert_eq!(titles(&[]), ["labwc autostart", "dock", "systemd user units", "b.service"]);
+        assert_eq!(titles(&["a.service".to_owned()]), ["labwc autostart", "dock", "systemd user units", "a.service", "b.service"]);
     }
 
     #[test]

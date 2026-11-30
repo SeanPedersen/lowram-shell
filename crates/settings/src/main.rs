@@ -1,9 +1,10 @@
-//! Low-RAM settings window for Wi-Fi and Bluetooth (replaces gnome-control-center panels
-//! and nm-connection-editor / blueman for everyday use). Exits when the window closes.
+//! Low-RAM settings window for Wi-Fi, Bluetooth and Auto-Start (replaces gnome-control-center
+//! panels and nm-connection-editor / blueman for everyday use). Exits when the window closes.
 //!
-//! Usage: `lowram-settings [wifi|bluetooth | --dump <wifi|bluetooth> <file.png> [--prompt] [--expand]]`
+//! Usage: `lowram-settings [wifi|bluetooth|autostart | --dump <page> <file.png> [--prompt] [--expand]]`
 
 mod app;
+mod autostart;
 mod bluetooth;
 mod cmd;
 mod model;
@@ -19,7 +20,8 @@ fn parse_page(word: Option<&str>) -> Result<Page, String> {
     match word {
         None | Some("wifi") => Ok(Page::Wifi),
         Some("bluetooth") => Ok(Page::Bluetooth),
-        Some(other) => Err(format!("unknown page '{other}' (expected wifi or bluetooth)")),
+        Some("autostart") => Ok(Page::Autostart),
+        Some(other) => Err(format!("unknown page '{other}' (expected wifi, bluetooth or autostart)")),
     }
 }
 

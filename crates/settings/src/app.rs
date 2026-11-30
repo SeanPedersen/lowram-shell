@@ -2,6 +2,7 @@
 //! Backend calls run on short-lived threads and report back through a channel.
 //! The process exits when the window closes, so nothing stays resident.
 
+use crate::autostart::{self, AutostartState};
 use crate::bluetooth::{self, BluetoothState};
 use crate::model::{Command, Hit, Model, Page, Prompt};
 use crate::render;
@@ -63,6 +64,7 @@ const APP_ID: &str = "lowram-settings";
 enum Msg {
     Wifi(WifiState),
     Bluetooth(BluetoothState),
+    Autostart(AutostartState),
     Finished { result: Result<String, String>, refresh: Page },
     ScanFinished(Page),
     Password { ssid: String, result: Result<String, String> },
@@ -240,6 +242,7 @@ impl App {
         match self.model.page {
             Page::Wifi => self.spawn(|| Msg::Wifi(wifi::read_state())),
             Page::Bluetooth => self.spawn(|| Msg::Bluetooth(bluetooth::read_state())),
+            Page::Autostart => self.spawn(|| Msg::Autostart(autostart::read_state())),
         }
     }
 
@@ -263,9 +266,10 @@ impl App {
         self.start_scan();
     }
 
+    /// Radio pages scan for networks / devices; other pages just re-read their state.
     fn start_scan(&mut self) {
         let page = self.model.page;
-        if self.model.scanning[page.index()] || !self.model.radio_enabled() && self.model.page_loaded() {
+        if !page.has_radio() || self.model.scanning[page.index()] || !self.model.radio_enabled() && self.model.page_loaded() {
             return;
         }
         self.model.scanning[page.index()] = true;
@@ -273,6 +277,7 @@ impl App {
             match page {
                 Page::Wifi => wifi::rescan(),
                 Page::Bluetooth => bluetooth::scan(),
+                Page::Autostart => {}
             }
             Msg::ScanFinished(page)
         });
@@ -286,6 +291,10 @@ impl App {
             }
             Msg::Bluetooth(state) if self.model.bluetooth.as_ref() != Some(&state) => {
                 self.model.bluetooth = Some(state);
+                self.draw();
+            }
+            Msg::Autostart(state) if self.model.autostart.as_ref() != Some(&state) => {
+                self.model.set_autostart(state);
                 self.draw();
             }
             Msg::Finished { result, refresh } => self.on_finished(result, refresh),
@@ -302,7 +311,7 @@ impl App {
                 }
                 self.draw();
             }
-            Msg::Wifi(_) | Msg::Bluetooth(_) => {}
+            Msg::Wifi(_) | Msg::Bluetooth(_) | Msg::Autostart(_) => {}
         }
     }
 
@@ -351,6 +360,17 @@ impl App {
                 let name = self.device_name(&address);
                 self.finish_later(Page::Bluetooth, format!("Removed {name}"), move || bluetooth::remove(&address));
             }
+            Command::AutostartSetEnabled { source, id, name, enabled } => {
+                let verb = if enabled { "will start at login" } else { "will no longer start at login" };
+                self.finish_later(Page::Autostart, format!("{name} {verb}"), move || autostart::set_enabled(source, &id, enabled));
+            }
+            Command::UnitStart(unit) => {
+                self.model.set_status(format!("Starting {unit}…"), false);
+                self.finish_later(Page::Autostart, format!("Started {unit}"), move || autostart::start_unit(&unit));
+            }
+            Command::UnitStop(unit) => {
+                self.finish_later(Page::Autostart, format!("Stopped {unit}"), move || autostart::stop_unit(&unit));
+            }
         }
         self.draw();
     }
@@ -395,6 +415,7 @@ impl App {
                     Msg::ScanFinished(Page::Bluetooth)
                 });
             }
+            Page::Autostart => return,
         }
         self.model.prompt = None;
         self.refresh_soon();
@@ -408,7 +429,14 @@ impl App {
             }
             Hit::Page(_) | Hit::PromptField => {}
             Hit::Toggle => self.toggle_radio(),
-            Hit::Scan => self.start_scan(),
+            Hit::Scan if self.model.page.has_radio() => self.start_scan(),
+            Hit::Scan => self.refresh(),
+            Hit::RowSwitch(index) => {
+                let command = self.model.rows().get(index).and_then(|row| row.switch.as_ref()).map(|switch| switch.command.clone());
+                if let Some(command) = command {
+                    return self.run_command(command);
+                }
+            }
             Hit::Row(index) => {
                 let primary = self.model.rows().get(index).and_then(|row| row.primary.clone());
                 if let Some(command) = primary {
