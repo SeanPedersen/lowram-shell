@@ -142,6 +142,31 @@ pub fn from_argb_bytes(width: u32, height: u32, argb: &[u8], size_px: u32) -> Op
     fit_into_square(pixmap, size_px)
 }
 
+const MAX_IMAGE_PIXELS: usize = 4096 * 4096;
+const RGB_CHANNELS: usize = 3;
+const RGBA_CHANNELS: usize = 4;
+
+/// Builds an icon from 8-bit RGB(A) rows (freedesktop notification `image-data`), fitted into a `size_px` square.
+pub fn from_rgba_bytes(width: u32, height: u32, rowstride: usize, channels: usize, data: &[u8], size_px: u32) -> Option<Pixmap> {
+    let (w, h) = (width as usize, height as usize);
+    if w == 0 || h == 0 || w * h > MAX_IMAGE_PIXELS || !(RGB_CHANNELS..=RGBA_CHANNELS).contains(&channels) {
+        return None;
+    }
+    if rowstride < w * channels || data.len() < rowstride * (h - 1) + w * channels {
+        return None;
+    }
+    let mut pixmap = Pixmap::new(width, height)?;
+    let rows = pixmap.data_mut().chunks_exact_mut(w * 4).zip(data.chunks(rowstride));
+    for (dst_row, src_row) in rows {
+        for (dst, src) in dst_row.chunks_exact_mut(4).zip(src_row.chunks_exact(channels)) {
+            let alpha = if channels == RGBA_CHANNELS { src[3] as u32 } else { 255 };
+            let premultiply = |channel: u8| ((channel as u32 * alpha + 127) / 255) as u8;
+            dst.copy_from_slice(&[premultiply(src[0]), premultiply(src[1]), premultiply(src[2]), alpha as u8]);
+        }
+    }
+    fit_into_square(pixmap, size_px)
+}
+
 /// Recolors a monochrome (symbolic) icon: keeps the alpha channel, replaces the colour.
 pub fn tint(icon: &mut Pixmap, color: Color) {
     for pixel in icon.data_mut().chunks_exact_mut(4) {

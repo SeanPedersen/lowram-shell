@@ -1,6 +1,6 @@
 //! Geometry and shape primitives.
 
-use tiny_skia::{Color, FillRule, Paint, PathBuilder, Pixmap, Stroke, Transform};
+use tiny_skia::{Color, FillRule, FilterQuality, Paint, PathBuilder, Pattern, Pixmap, SpreadMode, Stroke, Transform};
 
 /// Control-point distance that makes a cubic Bézier approximate a quarter circle.
 const QUARTER_CIRCLE_KAPPA: f32 = 0.552_284_75;
@@ -67,6 +67,17 @@ fn paint(color: Color) -> Paint<'static> {
 pub fn fill_rounded(pm: &mut Pixmap, area: Area, radius: f32, color: Color) {
     let Some(path) = rounded_path(area, radius) else { return };
     pm.fill_path(&path, &paint(color), FillRule::Winding, Transform::identity(), None);
+}
+
+/// Draws `image` stretched into `area` (pixels), clipped to rounded corners.
+pub fn fill_image_rounded(pm: &mut Pixmap, image: &Pixmap, area: Area, radius: f32) {
+    let Some(path) = rounded_path(area, radius) else { return };
+    let scale_x = area.w / image.width() as f32;
+    let scale_y = area.h / image.height() as f32;
+    let placement = Transform::from_scale(scale_x, scale_y).post_translate(area.x, area.y);
+    let shader = Pattern::new(image.as_ref(), SpreadMode::Pad, FilterQuality::Bicubic, 1.0, placement);
+    let paint = Paint { shader, anti_alias: true, ..Paint::default() };
+    pm.fill_path(&path, &paint, FillRule::Winding, Transform::identity(), None);
 }
 
 /// Strokes centered on the area's edge; pass `area.inset(width / 2.0)` for an inner border.

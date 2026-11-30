@@ -22,6 +22,10 @@ Low-RAM Rust replacements for GTK/Python/Qt shell components on labwc (wlroots).
   - Details: each row has a chevron button that expands an inline details panel (one open at a time, hairline + dim label / right-aligned value). Wi-Fi: security flags, signal %, band + channel, link speed, profile (saved / auto-join), IP, router, DNS (active connection via `nmcli connection show id`), BSSID, and for saved personal-security networks a "Password · Show" line (stored PSK read on demand via `nmcli -s -g 802-11-wireless-security.psk`, never polled or logged; click the key to hide, cleared on collapse or page switch; a "Copy" link puts it on the Wayland clipboard via our own `wl_data_source`, no wl-copy — it is dropped when another client takes the selection, and lost when the window closes without a clipboard manager). Bluetooth: type (BlueZ icon), status, battery, RSSI, trusted, services, address — `bluetoothctl info` is read for paired devices only (one spawn each per poll). Row subtitles summarise state · strongest security protocol · band / device type · battery. `--dump <page> out.png --expand` renders the first connected (else first) row expanded.
   - `model.rs` pure state + `Row` model (backend data -> rows with `Command`s) + password-field editing, `ui.rs` pure layout/paint/hit-test (rows painted first, opaque header/footer bands cover the overflow: no clip mask or second buffer), `wifi.rs` / `bluetooth.rs` nmcli / bluetoothctl parsers (unit-tested) + command wrappers, `cmd.rs` subprocess runner with timeouts, `app.rs` Wayland + calloop (backend calls on short-lived threads, results over a channel; 2 s poll of the visible page).
 
+- `crates/notifications` — notification daemon replacing mako: serves `org.freedesktop.Notifications` (spec 1.2: actions, body markup stripped to plain text, `image-data` / `image-path` / `app_icon` / `desktop-entry` icons, urgency, `resident`, `replaces_id`, `ActivationToken`). The bus name is the single-instance lock (exits if mako still owns it).
+  - UX: cards top-right below the top bar (`Layer::Top`, so fullscreen windows cover them), newest first, at most 4 visible (`model::MAX_VISIBLE`); a "N more · Clear all" footer from 3 notifications on. Card = icon (images rounded) + app name + bold summary (2 lines) + body (4 lines, word-wrapped via `gfx::Fonts::wrap`) + up to 3 action buttons; an always-visible × in the top-right corner (faint, brightens on card hover). Left click on the card runs the `default` action (else dismisses), middle/right click dismisses. Critical = red border, never expires. Timeouts (-1 = default): low 4 s, normal 6 s, 10 s with actions; they start only once a card is visible, pause while the pointer is over the stack and resume with a 2 s grace.
+  - `bus.rs` zbus server on a worker thread (parses hints, decodes icons, emits signals sent back from the main loop; ActivationToken → ActionInvoked → NotificationClosed order), `model.rs` pure stack/deadline logic (unit-tested), `ui.rs` pure layout/paint/hit-test, `icon.rs` icon resolution, `markup.rs` tag stripping + entity decoding, `app.rs` Wayland + calloop (one layer surface for the whole stack, input region = cards only, xdg-activation token per action click so the app may raise its window; surface freed when empty, one expiry timer only while something can expire), `render.rs` fonts and `notifications --dump out.png` (sample stack at 2x).
+
 ## Usage
 
 - `system-menu --preload` start resident and hidden (login); `system-menu` toggles (starts visible if none is running).
@@ -33,13 +37,15 @@ Low-RAM Rust replacements for GTK/Python/Qt shell components on labwc (wlroots).
 
 ## Stack
 
-Rust 2024, cargo workspace, `smithay-client-toolkit` 0.20 (0.21 dropped the `delegate_*` macros), `calloop`, `tiny-skia`, `ab_glyph`, `resvg` (no text/image features). No GTK. D-Bus: only `topbar` uses `zbus` (tray); other backends shell out as before.
+Rust 2024, cargo workspace, `smithay-client-toolkit` 0.20 (0.21 dropped the `delegate_*` macros), `calloop`, `tiny-skia`, `ab_glyph`, `resvg` (no text/image features). No GTK. D-Bus: `topbar` (tray) and `notifications` use `zbus`; other backends shell out as before.
 
 ## Measured (PSS)
 
 Python/GTK4 system-menu: ~58 MB, Rust: ~4 MB. ironbar ~61 MB + dock-hotspot ~44 MB + dock-intellihide ~8 MB, Rust dock: ~4 MB. swayosd-server ~88 MB RSS replaced by ~0 MB extra in system-menu (resident ~3.5 MB PSS with OSD visible).
 
 Settings window: ~6 MB PSS while open (0 when closed; not resident).
+
+Notifications: ~3.2 MB PSS idle, ~4.2 MB with cards shown (mako: ~0.2 MB PSS / 5 MB RSS, its pango/cairo pages are shared with other processes; the gain is design/UX consistency, not RAM). The 880 KB font is read into anonymous memory by `gfx::Fonts::load`; mmapping it would make it shareable.
 
 ## Conventions
 

@@ -432,6 +432,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "notifications"
+version = "0.1.0"
+dependencies = [
+ "futures-channel",
+ "futures-util",
+ "gfx",
+ "smithay-client-toolkit",
+ "tiny-skia",
+ "wayland-client",
+ "zbus",
+]
+
+[[package]]
 name = "num-traits"
 version = "0.2.19"
 source = "registry+https://github.com/rust-lang/crates.io-index"
