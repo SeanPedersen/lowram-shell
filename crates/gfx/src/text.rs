@@ -2,6 +2,8 @@
 
 use crate::draw::blend_pixel;
 use ab_glyph::{Font, FontRef, PxScale, ScaleFont, VariableFont, point};
+use std::cell::RefCell;
+use std::collections::HashMap;
 use std::process::Command;
 use tiny_skia::{Color, Pixmap};
 
@@ -16,9 +18,25 @@ pub enum Weight {
     Bold,
 }
 
+/// Horizontal sub-pixel positions a glyph bitmap is cached at (quarter pixels).
+const SUBPIXEL_STEPS: f32 = 4.0;
+/// Bound on cached glyph bitmaps (a few KB each at most); the cache restarts when exceeded.
+const MAX_CACHED_GLYPHS: usize = 4096;
+
+/// Rasterised glyph coverage relative to its integer origin on the baseline.
+struct GlyphBitmap {
+    left: i32,
+    top: i32,
+    width: usize,
+    coverage: Vec<u8>,
+}
+
+type GlyphKey = (bool, u32, u16, u8);
+
 pub struct Fonts {
     regular: FontRef<'static>,
     bold: FontRef<'static>,
+    glyphs: RefCell<HashMap<GlyphKey, Option<GlyphBitmap>>>,
 }
 
 fn font_path(family: &str) -> String {
@@ -36,7 +54,7 @@ impl Fonts {
         let mut bold = FontRef::try_from_slice(bytes).ok()?;
         regular.set_variation(b"wght", REGULAR_WEIGHT);
         bold.set_variation(b"wght", BOLD_WEIGHT);
-        Some(Self { regular, bold })
+        Some(Self { regular, bold, glyphs: RefCell::new(HashMap::new()) })
     }
 
     fn font(&self, weight: Weight) -> &FontRef<'static> {
@@ -144,34 +162,62 @@ impl Fonts {
         chunk
     }
 
-    /// Draws `text` with its line box starting at `top`.
+    fn rasterise(font: &FontRef<'static>, scale: PxScale, id: ab_glyph::GlyphId, subpixel: u8) -> Option<GlyphBitmap> {
+        let origin = point(subpixel as f32 / SUBPIXEL_STEPS, 0.0);
+        let outlined = font.outline_glyph(id.with_scale_and_position(scale, origin))?;
+        let bounds = outlined.px_bounds();
+        let (width, height) = (bounds.width().ceil() as usize, bounds.height().ceil() as usize);
+        let mut coverage = vec![0u8; width * height];
+        outlined.draw(|gx, gy, value| {
+            if let Some(cell) = coverage.get_mut(gy as usize * width + gx as usize) {
+                *cell = (value * 255.0).round() as u8;
+            }
+        });
+        Some(GlyphBitmap { left: bounds.min.x as i32, top: bounds.min.y as i32, width, coverage })
+    }
+
+    /// Draws `text` with its line box starting at `top`. Glyph bitmaps are cached per
+    /// (weight, size, glyph, quarter-pixel offset), so scrolling only blits.
     pub fn draw(&self, pm: &mut Pixmap, weight: Weight, px: f32, x: f32, top: f32, color: Color, text: &str) {
-        let scaled = self.font(weight).as_scaled(self.scale(weight, px));
-        let baseline = top + scaled.ascent();
+        let font = self.font(weight);
+        let scaled = font.as_scaled(self.scale(weight, px));
+        let baseline = (top + scaled.ascent()).round() as i32;
         let mut cursor = x;
         let mut previous = None;
         let width = pm.width() as i32;
         let height = pm.height() as i32;
+        let mut cache = self.glyphs.borrow_mut();
+        if cache.len() > MAX_CACHED_GLYPHS {
+            cache.clear();
+        }
         for ch in text.chars() {
             let id = scaled.glyph_id(ch);
             if let Some(prev) = previous {
                 cursor += scaled.kern(prev, id);
             }
-            let glyph = id.with_scale_and_position(scaled.scale(), point(cursor, baseline));
+            let origin_x = cursor.floor();
+            let subpixel = ((cursor - origin_x) * SUBPIXEL_STEPS) as u8;
             cursor += scaled.h_advance(id);
             previous = Some(id);
-            let Some(outlined) = scaled.outline_glyph(glyph) else { continue };
-            let bounds = outlined.px_bounds();
+            let key = (weight == Weight::Bold, px.to_bits(), id.0, subpixel);
+            let bitmap = cache.entry(key).or_insert_with(|| Self::rasterise(font, scaled.scale(), id, subpixel));
+            let Some(bitmap) = bitmap else { continue };
             let data = pm.data_mut();
-            outlined.draw(|gx, gy, coverage| {
-                let px_x = bounds.min.x as i32 + gx as i32;
-                let px_y = bounds.min.y as i32 + gy as i32;
-                if px_x < 0 || px_y < 0 || px_x >= width || px_y >= height {
-                    return;
+            let (left, glyph_top) = (origin_x as i32 + bitmap.left, baseline + bitmap.top);
+            for (row, line) in bitmap.coverage.chunks_exact(bitmap.width.max(1)).enumerate() {
+                let py = glyph_top + row as i32;
+                if py < 0 || py >= height {
+                    continue;
                 }
-                let index = ((px_y * width + px_x) * 4) as usize;
-                blend_pixel(&mut data[index..index + 4], color, coverage);
-            });
+                for (col, &value) in line.iter().enumerate() {
+                    let px_x = left + col as i32;
+                    if value == 0 || px_x < 0 || px_x >= width {
+                        continue;
+                    }
+                    let index = ((py * width + px_x) * 4) as usize;
+                    blend_pixel(&mut data[index..index + 4], color, value as f32 / 255.0);
+                }
+            }
         }
     }
 }

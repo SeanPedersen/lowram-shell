@@ -8,3 +8,15 @@ lto = true
 codegen-units = 1
 panic = "abort"
 strip = true
+
+# Pixel loops (blending, rasterising, glyph coverage) are 3-10x slower at opt-level "s"; keep the rest small.
+[profile.release.package.tiny-skia]
+opt-level = 3
+[profile.release.package.tiny-skia-path]
+opt-level = 3
+[profile.release.package.ab_glyph]
+opt-level = 3
+[profile.release.package.ab_glyph_rasterizer]
+opt-level = 3
+[profile.release.package.gfx]
+opt-level = 3
