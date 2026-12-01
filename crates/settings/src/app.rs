@@ -48,7 +48,7 @@ use smithay_client_toolkit::{
 use std::io::Write;
 use std::num::NonZeroU32;
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use wayland_client::{
     Connection, QueueHandle,
     globals::registry_queue_init,
@@ -56,6 +56,10 @@ use wayland_client::{
 };
 
 const POLL_INTERVAL: Duration = Duration::from_secs(2);
+/// The autostart read scans /proc and spawns two systemctl calls, so it is polled lazily.
+const AUTOSTART_POLL_INTERVAL: Duration = Duration::from_secs(10);
+/// Background polls are skipped while the user is scrolling so they never compete with frames.
+const SCROLL_IDLE: Duration = Duration::from_millis(800);
 const REFRESH_DELAY: Duration = Duration::from_millis(600);
 const POOL_BUFFER_COUNT: usize = 2;
 const SCROLL_NOTCH_ROWS: f32 = 0.75;
@@ -92,6 +96,8 @@ struct App {
     data_device: Option<DataDevice>,
     clipboard: Option<Clipboard>,
     last_serial: u32,
+    last_scroll: Option<Instant>,
+    autostart_in_flight: bool,
     qh: QueueHandle<App>,
     registry_state: RegistryState,
     seat_state: SeatState,
@@ -150,6 +156,8 @@ pub fn run(page: Page) -> Result<(), String> {
         data_device: None,
         clipboard: None,
         last_serial: 0,
+        last_scroll: None,
+        autostart_in_flight: false,
         qh: qh.clone(),
         registry_state: RegistryState::new(&globals),
         seat_state: SeatState::new(&globals, &qh),
@@ -238,12 +246,20 @@ impl App {
         });
     }
 
-    fn refresh(&self) {
+    fn refresh(&mut self) {
         match self.model.page {
             Page::Wifi => self.spawn(|| Msg::Wifi(wifi::read_state())),
             Page::Bluetooth => self.spawn(|| Msg::Bluetooth(bluetooth::read_state())),
-            Page::Autostart => self.spawn(|| Msg::Autostart(autostart::read_state())),
+            Page::Autostart if self.autostart_in_flight => {}
+            Page::Autostart => {
+                self.autostart_in_flight = true;
+                self.spawn(|| Msg::Autostart(autostart::read_state()));
+            }
         }
+    }
+
+    fn scrolled_recently(&self) -> bool {
+        self.last_scroll.is_some_and(|at| at.elapsed() < SCROLL_IDLE)
     }
 
     fn refresh_soon(&self) {
@@ -256,8 +272,11 @@ impl App {
     /// Only the visible page is polled; external changes (other tools, signal drift) show up here.
     fn start_polling(&self) {
         let _ = self.loop_handle.insert_source(Timer::from_duration(POLL_INTERVAL), |_, _, app| {
-            app.refresh();
-            TimeoutAction::ToDuration(POLL_INTERVAL)
+            let interval = if app.model.page == Page::Autostart { AUTOSTART_POLL_INTERVAL } else { POLL_INTERVAL };
+            if !app.scrolled_recently() {
+                app.refresh();
+            }
+            TimeoutAction::ToDuration(interval)
         });
     }
 
@@ -284,6 +303,9 @@ impl App {
     }
 
     fn on_message(&mut self, message: Msg) {
+        if matches!(message, Msg::Autostart(_)) {
+            self.autostart_in_flight = false;
+        }
         match message {
             Msg::Wifi(state) if self.model.wifi.as_ref() != Some(&state) => {
                 self.model.wifi = Some(state);
@@ -510,6 +532,7 @@ impl App {
     }
 
     fn scroll(&mut self, pixels: f32) {
+        self.last_scroll = Some(Instant::now());
         let (_, layout) = self.layout();
         let slot = self.model.page.index();
         let target = (self.model.scroll[slot] + pixels).clamp(0.0, layout.max_scroll);
@@ -613,6 +636,7 @@ impl KeyboardHandler for App {
 
 impl PointerHandler for App {
     fn pointer_frame(&mut self, connection: &Connection, _: &QueueHandle<Self>, _: &wl_pointer::WlPointer, events: &[PointerEvent]) {
+        let mut scroll_pixels = 0.0;
         for event in events {
             let (x, y) = (event.position.0 as f32, event.position.1 as f32);
             match event.kind {
@@ -635,10 +659,13 @@ impl PointerHandler for App {
                 PointerEventKind::Axis { vertical, .. } => {
                     let notch = ROW_HEIGHT * SCROLL_NOTCH_ROWS;
                     let pixels = if vertical.discrete != 0 { vertical.discrete as f32 * notch } else { vertical.absolute as f32 };
-                    self.scroll(pixels);
+                    scroll_pixels += pixels;
                 }
                 _ => {}
             }
+        }
+        if scroll_pixels != 0.0 {
+            self.scroll(scroll_pixels);
         }
     }
 }

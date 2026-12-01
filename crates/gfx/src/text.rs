@@ -70,19 +70,30 @@ impl Fonts {
         width
     }
 
+    /// Shortens `text` with a trailing ellipsis to fit `max_width`. One pass over cumulative
+    /// advances (O(n)) instead of re-measuring every shorter candidate.
     pub fn ellipsize(&self, weight: Weight, px: f32, text: &str, max_width: f32) -> String {
         if self.measure(weight, px, text) <= max_width {
             return text.to_owned();
         }
-        let mut kept: Vec<char> = text.chars().collect();
-        while !kept.is_empty() {
-            kept.pop();
-            let candidate: String = kept.iter().collect::<String>().trim_end().to_owned() + ELLIPSIS;
-            if self.measure(weight, px, &candidate) <= max_width {
-                return candidate;
+        let budget = max_width - self.measure(weight, px, ELLIPSIS);
+        let scaled = self.font(weight).as_scaled(self.scale(weight, px));
+        let mut width = 0.0;
+        let mut previous = None;
+        let mut fitting_end = 0;
+        for (offset, ch) in text.char_indices() {
+            let id = scaled.glyph_id(ch);
+            if let Some(prev) = previous {
+                width += scaled.kern(prev, id);
             }
+            width += scaled.h_advance(id);
+            if width > budget {
+                break;
+            }
+            previous = Some(id);
+            fitting_end = offset + ch.len_utf8();
         }
-        ELLIPSIS.to_owned()
+        text[..fitting_end].trim_end().to_owned() + ELLIPSIS
     }
 
     /// Greedy word wrap honouring `\n`; words wider than a line are broken by characters.

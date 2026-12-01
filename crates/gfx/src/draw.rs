@@ -65,8 +65,17 @@ fn paint(color: Color) -> Paint<'static> {
 }
 
 pub fn fill_rounded(pm: &mut Pixmap, area: Area, radius: f32, color: Color) {
+    if radius <= 0.0 {
+        return fill_rect(pm, area, color);
+    }
     let Some(path) = rounded_path(area, radius) else { return };
     pm.fill_path(&path, &paint(color), FillRule::Winding, Transform::identity(), None);
+}
+
+/// Square-cornered fill; skips path rasterisation (full-width bands and backgrounds).
+fn fill_rect(pm: &mut Pixmap, area: Area, color: Color) {
+    let Some(rect) = tiny_skia::Rect::from_xywh(area.x, area.y, area.w, area.h) else { return };
+    pm.fill_rect(rect, &paint(color), Transform::identity(), None);
 }
 
 /// Draws `image` stretched into `area` (pixels), clipped to rounded corners.
