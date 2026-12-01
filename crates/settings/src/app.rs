@@ -97,6 +97,9 @@ struct App {
     clipboard: Option<Clipboard>,
     last_serial: u32,
     last_scroll: Option<Instant>,
+    /// A frame callback is outstanding: further redraw requests are coalesced into one.
+    frame_pending: bool,
+    redraw_queued: bool,
     autostart_in_flight: bool,
     qh: QueueHandle<App>,
     registry_state: RegistryState,
@@ -157,6 +160,8 @@ pub fn run(page: Page) -> Result<(), String> {
         clipboard: None,
         last_serial: 0,
         last_scroll: None,
+        frame_pending: false,
+        redraw_queued: false,
         autostart_in_flight: false,
         qh: qh.clone(),
         registry_state: RegistryState::new(&globals),
@@ -185,7 +190,7 @@ pub fn run(page: Page) -> Result<(), String> {
 
 /// Copies the pixmap into a fresh shm buffer and commits it. `Abgr8888` has the same byte order
 /// as the pixmap (plain memcpy); compositors without it get a red/blue swizzle into `Argb8888`.
-fn present(surface: &mut Surface, scale: i32, native_rgba: bool) {
+fn present(surface: &mut Surface, scale: i32, native_rgba: bool, qh: &QueueHandle<App>) {
     let (width, height) = (surface.pixmap.width() as i32, surface.pixmap.height() as i32);
     let format = if native_rgba { wl_shm::Format::Abgr8888 } else { wl_shm::Format::Argb8888 };
     let Ok((buffer, canvas)) = surface.pool.create_buffer(width, height, width * 4, format) else {
@@ -202,6 +207,7 @@ fn present(surface: &mut Surface, scale: i32, native_rgba: bool) {
     wl_surface.set_buffer_scale(scale);
     wl_surface.damage_buffer(0, 0, width, height);
     let _ = buffer.attach_to(wl_surface);
+    wl_surface.frame(qh, wl_surface.clone());
     surface.window.commit();
 }
 
@@ -224,15 +230,27 @@ impl App {
         current_layout(&mut self.model, self.surface.size, &self.fonts)
     }
 
+    /// Redraw request: paints at once, or is coalesced while the compositor still owes a frame
+    /// callback (otherwise wheel bursts queue more full-window buffers than it can consume).
     fn draw(&mut self) {
+        if self.frame_pending {
+            self.redraw_queued = true;
+            return;
+        }
+        self.paint_frame();
+    }
+
+    fn paint_frame(&mut self) {
         if !self.surface.configured {
             return;
         }
+        self.frame_pending = true;
+        self.redraw_queued = false;
         let (rows, layout) = self.layout();
         let mut painter = Painter { pixmap: &mut self.surface.pixmap, fonts: &self.fonts, icons: &mut self.icons, scale: self.scale as f32 };
         ui::paint(&mut painter, &self.model, &rows, &layout);
         let native_rgba = self.shm.formats().contains(&wl_shm::Format::Abgr8888);
-        present(&mut self.surface, self.scale, native_rgba);
+        present(&mut self.surface, self.scale, native_rgba, &self.qh);
     }
 
     fn resize(&mut self, size: (u32, u32)) {
@@ -578,10 +596,15 @@ impl CompositorHandler for App {
         self.scale = factor;
         self.icons.clear();
         self.resize(self.surface.size);
-        self.draw();
+        self.paint_frame();
     }
     fn transform_changed(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_surface::WlSurface, _: wl_output::Transform) {}
-    fn frame(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_surface::WlSurface, _: u32) {}
+    fn frame(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_surface::WlSurface, _: u32) {
+        self.frame_pending = false;
+        if self.redraw_queued {
+            self.paint_frame();
+        }
+    }
     fn surface_enter(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_surface::WlSurface, _: &wl_output::WlOutput) {}
     fn surface_leave(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_surface::WlSurface, _: &wl_output::WlOutput) {}
 }
@@ -598,7 +621,7 @@ impl WindowHandler for App {
             self.resize(size);
         }
         self.surface.configured = true;
-        self.draw();
+        self.paint_frame();
     }
 }
 

@@ -89,6 +89,10 @@ fn fill_rounded_scanline(pm: &mut Pixmap, area: Area, radius: f32, color: Color)
     let last_x = (x1.ceil() as i32).min(width);
     let first_y = (y0.floor() as i32).max(0);
     let last_y = (y1.ceil() as i32).min(height);
+    // Fully outside the pixmap (e.g. layout of a larger window): `clamp` below would panic.
+    if first_x >= last_x || first_y >= last_y {
+        return;
+    }
     let source = [color.red() * 255.0, color.green() * 255.0, color.blue() * 255.0, 255.0];
     let alpha = color.alpha();
     let data = pm.data_mut();
