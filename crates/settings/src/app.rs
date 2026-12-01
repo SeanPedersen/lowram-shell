@@ -183,14 +183,20 @@ pub fn run(page: Page) -> Result<(), String> {
     Ok(())
 }
 
-/// Copies the pixmap (RGBA) into a fresh shm buffer (BGRA) and commits it.
-fn present(surface: &mut Surface, scale: i32) {
+/// Copies the pixmap into a fresh shm buffer and commits it. `Abgr8888` has the same byte order
+/// as the pixmap (plain memcpy); compositors without it get a red/blue swizzle into `Argb8888`.
+fn present(surface: &mut Surface, scale: i32, native_rgba: bool) {
     let (width, height) = (surface.pixmap.width() as i32, surface.pixmap.height() as i32);
-    let Ok((buffer, canvas)) = surface.pool.create_buffer(width, height, width * 4, wl_shm::Format::Argb8888) else {
+    let format = if native_rgba { wl_shm::Format::Abgr8888 } else { wl_shm::Format::Argb8888 };
+    let Ok((buffer, canvas)) = surface.pool.create_buffer(width, height, width * 4, format) else {
         return;
     };
-    for (dst, src) in canvas.chunks_exact_mut(4).zip(surface.pixmap.data().chunks_exact(4)) {
-        dst.copy_from_slice(&[src[2], src[1], src[0], src[3]]);
+    if native_rgba {
+        canvas.copy_from_slice(surface.pixmap.data());
+    } else {
+        for (dst, src) in canvas.chunks_exact_mut(4).zip(surface.pixmap.data().chunks_exact(4)) {
+            dst.copy_from_slice(&[src[2], src[1], src[0], src[3]]);
+        }
     }
     let wl_surface = surface.window.wl_surface();
     wl_surface.set_buffer_scale(scale);
@@ -225,7 +231,8 @@ impl App {
         let (rows, layout) = self.layout();
         let mut painter = Painter { pixmap: &mut self.surface.pixmap, fonts: &self.fonts, icons: &mut self.icons, scale: self.scale as f32 };
         ui::paint(&mut painter, &self.model, &rows, &layout);
-        present(&mut self.surface, self.scale);
+        let native_rgba = self.shm.formats().contains(&wl_shm::Format::Abgr8888);
+        present(&mut self.surface, self.scale, native_rgba);
     }
 
     fn resize(&mut self, size: (u32, u32)) {

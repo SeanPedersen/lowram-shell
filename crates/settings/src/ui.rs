@@ -5,7 +5,7 @@
 
 use crate::model::{Hit, Model, Page, Row, RowKind, PAGES};
 use crate::theme::*;
-use gfx::draw::{fill_rounded, with_alpha};
+use gfx::draw::{fill_rounded, flatten_over, with_alpha};
 use gfx::{Area, Fonts, Icons, Pixmap, Weight};
 use tiny_skia::Color;
 
@@ -371,7 +371,7 @@ fn paint_item(p: &mut Painter, model: &Model, row: &Row, placed: &RowLayout) {
     let expanded = model.expanded.as_deref() == Some(row.key.as_str());
     let idle = if row.highlighted { control_hover() } else { control_idle() };
     let background = if clickable { shade(model, Hit::Row(placed.index), idle, control_hover()) } else { idle };
-    p.shape(card, ROW_RADIUS, background);
+    p.shape(card, ROW_RADIUS, flatten_over(window_background(), background));
 
     let center_y = area.y + ROW_HEIGHT / 2.0;
     p.icon(row.icon, area.x + ROW_PADDING_X + ICON_SIZE / 2.0, center_y, text());

@@ -131,12 +131,40 @@ fn fill_rounded_scanline(pm: &mut Pixmap, area: Area, radius: f32, color: Color)
             continue;
         }
         let keep = FIXED_ONE - weight;
+        if keep == 0 {
+            let solid = source.map(|channel| channel.round() as u8);
+            fill_solid(&mut data[row + span_start as usize * 4..row + span_end as usize * 4], solid);
+            continue;
+        }
         let premultiplied = source.map(|channel| (channel * weight as f32).round() as u32);
         let [red, green, blue, opaque] = premultiplied;
+        let mix = |src: u32, dst: u8| ((src + dst as u32 * keep + FIXED_ONE / 2) >> FIXED_SHIFT).min(255) as u8;
+        // Backgrounds are mostly uniform, so remember the last input pixel and its blend result.
+        let mut last_input = [0u8; 4];
+        let mut last_output = [0u8; 4];
+        let mut have_last = false;
         for pixel in data[row + span_start as usize * 4..row + span_end as usize * 4].chunks_exact_mut(4) {
-            let mix = |src: u32, dst: u8| ((src + dst as u32 * keep + FIXED_ONE / 2) >> FIXED_SHIFT).min(255) as u8;
-            pixel.copy_from_slice(&[mix(red, pixel[0]), mix(green, pixel[1]), mix(blue, pixel[2]), mix(opaque, pixel[3])]);
+            if have_last && pixel == last_input {
+                pixel.copy_from_slice(&last_output);
+                continue;
+            }
+            last_input.copy_from_slice(pixel);
+            last_output = [mix(red, pixel[0]), mix(green, pixel[1]), mix(blue, pixel[2]), mix(opaque, pixel[3])];
+            pixel.copy_from_slice(&last_output);
+            have_last = true;
         }
+    }
+}
+
+/// Fills `span` with one pixel by doubling copies (memcpy speed, no per-pixel loop).
+fn fill_solid(span: &mut [u8], pixel: [u8; 4]) {
+    let Some(head) = span.get_mut(..4) else { return };
+    head.copy_from_slice(&pixel);
+    let mut filled = 4;
+    while filled < span.len() {
+        let chunk = filled.min(span.len() - filled);
+        span.copy_within(0..chunk, filled);
+        filled += chunk;
     }
 }
 
@@ -162,6 +190,14 @@ pub fn stroke_rounded(pm: &mut Pixmap, area: Area, radius: f32, width: f32, colo
     let Some(path) = rounded_path(area, radius) else { return };
     let stroke = Stroke { width, ..Stroke::default() };
     pm.stroke_path(&path, &paint(color), &stroke, Transform::identity(), None);
+}
+
+/// `overlay` composited over the opaque `base`: an opaque colour that draws identically but
+/// takes the solid-fill fast path (cards over a uniform window background).
+pub fn flatten_over(base: Color, overlay: Color) -> Color {
+    let alpha = overlay.alpha();
+    let mix = |over: f32, under: f32| over * alpha + under * (1.0 - alpha);
+    Color::from_rgba(mix(overlay.red(), base.red()), mix(overlay.green(), base.green()), mix(overlay.blue(), base.blue()), 1.0).unwrap_or(base)
 }
 
 pub fn rgba(r: u8, g: u8, b: u8, a: f32) -> Color {
