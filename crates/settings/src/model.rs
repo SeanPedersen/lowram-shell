@@ -2,22 +2,25 @@
 
 use crate::autostart::{AutostartState, Entry, Source};
 use crate::bluetooth::{BluetoothState, Device};
+use crate::power::{MANAGED_PROFILES, PowerProfile, PowerState};
 use crate::wifi::{Network, WifiState};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Page {
     Wifi,
     Bluetooth,
+    Power,
     Autostart,
 }
 
-pub const PAGES: [Page; 3] = [Page::Wifi, Page::Bluetooth, Page::Autostart];
+pub const PAGES: [Page; 4] = [Page::Wifi, Page::Bluetooth, Page::Power, Page::Autostart];
 
 impl Page {
     pub fn title(self) -> &'static str {
         match self {
             Page::Wifi => "Wi-Fi",
             Page::Bluetooth => "Bluetooth",
+            Page::Power => "Power",
             Page::Autostart => "Auto-Start",
         }
     }
@@ -26,13 +29,14 @@ impl Page {
         match self {
             Page::Wifi => "network-wireless-symbolic",
             Page::Bluetooth => "bluetooth-active-symbolic",
+            Page::Power => "power-profile-balanced-symbolic",
             Page::Autostart => "system-run-symbolic",
         }
     }
 
     /// Pages with an on/off switch in the header and a background scan.
     pub fn has_radio(self) -> bool {
-        self != Page::Autostart
+        matches!(self, Page::Wifi | Page::Bluetooth)
     }
 
     pub fn index(self) -> usize {
@@ -53,6 +57,8 @@ pub enum Command {
     AutostartSetEnabled { source: Source, id: String, name: String, enabled: bool },
     UnitStart(String),
     UnitStop(String),
+    PowerSetProfile(PowerProfile),
+    PowerSetLidClose { profile: PowerProfile, stay_awake: bool },
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -142,6 +148,7 @@ pub struct Model {
     pub page: Page,
     pub wifi: Option<WifiState>,
     pub bluetooth: Option<BluetoothState>,
+    pub power: Option<PowerState>,
     pub autostart: Option<AutostartState>,
     /// systemd units listed this session; they stay listed after being disabled.
     pub listed_units: Vec<String>,
@@ -163,6 +170,7 @@ impl Model {
             page,
             wifi: None,
             bluetooth: None,
+            power: None,
             autostart: None,
             listed_units: Vec::new(),
             scroll: [0.0; PAGES.len()],
@@ -194,7 +202,7 @@ impl Model {
         match self.page {
             Page::Wifi => self.wifi.as_ref().is_some_and(|wifi| wifi.enabled),
             Page::Bluetooth => self.bluetooth.as_ref().is_some_and(|bluetooth| bluetooth.powered),
-            Page::Autostart => true,
+            Page::Power | Page::Autostart => true,
         }
     }
 
@@ -202,6 +210,7 @@ impl Model {
         match self.page {
             Page::Wifi => self.wifi.is_some(),
             Page::Bluetooth => self.bluetooth.is_some(),
+            Page::Power => self.power.is_some(),
             Page::Autostart => self.autostart.is_some(),
         }
     }
@@ -210,6 +219,7 @@ impl Model {
         match self.page {
             Page::Wifi => self.wifi.as_ref().map(wifi_rows).unwrap_or_default(),
             Page::Bluetooth => self.bluetooth.as_ref().map(bluetooth_rows).unwrap_or_default(),
+            Page::Power => self.power.as_ref().map(power_rows).unwrap_or_default(),
             Page::Autostart => self.autostart.as_ref().map(|state| autostart_rows(state, &self.listed_units)).unwrap_or_default(),
         }
     }
@@ -234,6 +244,7 @@ impl Model {
             (Page::Bluetooth, false) => Some("Bluetooth is turned off"),
             (Page::Wifi, true) => Some("No networks found"),
             (Page::Bluetooth, true) => Some("No devices found. Press the refresh button to scan."),
+            (Page::Power, _) => Some("No power profiles available"),
             (Page::Autostart, _) => Some("Nothing starts automatically"),
         }
         .filter(|_| self.rows().is_empty())
@@ -392,6 +403,78 @@ fn bluetooth_row(device: &Device) -> Row {
         primary,
         buttons,
         switch: None,
+    }
+}
+
+fn power_rows(state: &PowerState) -> Vec<Row> {
+    let mut rows = Vec::with_capacity(MANAGED_PROFILES.len() * 3);
+    for profile in MANAGED_PROFILES {
+        rows.push(Row::section(profile.label()));
+        rows.push(power_profile_row(state, profile));
+        rows.push(power_lid_row(state, profile));
+    }
+    rows
+}
+
+fn power_profile_row(state: &PowerState, profile: PowerProfile) -> Row {
+    let active = state.is_active(profile);
+    let detail = if active { "Active" } else { "Click to activate" };
+    let primary = (!active).then_some(Command::PowerSetProfile(profile));
+    let buttons = if active {
+        Vec::new()
+    } else {
+        vec![RowButton { label: "Activate", command: Command::PowerSetProfile(profile) }]
+    };
+    Row {
+        kind: RowKind::Item,
+        key: format!("power:profile:{}", profile.id()),
+        icon: profile.icon(),
+        title: profile.label().to_owned(),
+        detail: detail.to_owned(),
+        details: Vec::new(),
+        reveals_password: false,
+        highlighted: active,
+        primary,
+        buttons,
+        switch: None,
+    }
+}
+
+fn power_lid_row(state: &PowerState, profile: PowerProfile) -> Row {
+    let active = state.is_active(profile);
+    let stays_awake = state.config.lid_action(profile).stays_awake();
+    let ac_override = profile == PowerProfile::Performance && state.ac_lid_ignored_by_logind && !stays_awake;
+    let detail = match (stays_awake, ac_override) {
+        (true, _) => "Machine stays active when lid is closed",
+        (false, true) => "Suspends on battery · AC stays awake (logind.conf)",
+        (false, false) => "Suspends when lid is closed",
+    };
+    let status = match (active, stays_awake) {
+        (true, true) => "Active · lid-switch inhibitor held by topbar",
+        (false, true) => "Applies when this profile is active",
+        (_, false) => "Uses systemd-logind default",
+    };
+    let mut details = vec![
+        pair("Profile", profile.label()),
+        pair("Lid closed", if stays_awake { "Stay awake" } else { "Suspend" }),
+        pair("Status", status),
+    ];
+    if ac_override {
+        details.push(pair("AC override", "/etc/systemd/logind.conf.d ignores lid close on AC"));
+    }
+    let command = Command::PowerSetLidClose { profile, stay_awake: !stays_awake };
+    Row {
+        kind: RowKind::Item,
+        key: format!("power:lid:{}", profile.id()),
+        icon: "computer-symbolic",
+        title: "Stay awake when lid is closed".to_owned(),
+        detail: detail.to_owned(),
+        details,
+        reveals_password: false,
+        highlighted: false,
+        primary: None,
+        buttons: Vec::new(),
+        switch: Some(RowSwitch { on: stays_awake, command }),
     }
 }
 
@@ -578,5 +661,24 @@ mod tests {
         prompt.insert("ab\n\tc");
         prompt.backspace();
         assert_eq!(prompt.password, "ab");
+    }
+
+    #[test]
+    fn power_rows_show_both_profiles_and_per_profile_lid_switches() {
+        let state = PowerState {
+            active_profile: "power-saver".to_owned(),
+            config: crate::power::PowerConfig::default(),
+            ac_lid_ignored_by_logind: true,
+        };
+        let rows = power_rows(&state);
+        assert_eq!(rows.len(), 6);
+        assert_eq!(rows[0].title, "Performance");
+        assert!(!rows[1].highlighted);
+        assert_eq!(rows[1].primary, Some(Command::PowerSetProfile(PowerProfile::Performance)));
+        assert_eq!(rows[2].switch.as_ref().map(|s| s.on), Some(true));
+        assert_eq!(rows[3].title, "Power Saver");
+        assert!(rows[4].highlighted);
+        assert_eq!(rows[4].primary, None);
+        assert_eq!(rows[5].switch.as_ref().map(|s| s.on), Some(false));
     }
 }

@@ -8,7 +8,8 @@ use crate::theme::*;
 use crate::ui::{self, Content, Layout, Painter, Target};
 use crate::menu_ui::{self, MenuLayout};
 use crate::tray::{self, IconSource, MenuEntry, TrayCommand, TrayEvent, TrayItem};
-use crate::{bartext, clock, launch, status, watch};
+use crate::system_bus::{self, SystemEvent};
+use crate::{bartext, clock, launch, power_inhibit, status, watch};
 use futures_channel::mpsc::UnboundedSender;
 use gfx::{AppIcons, Fonts, Icons, Pixmap};
 use smithay_client_toolkit::{
@@ -137,14 +138,25 @@ pub fn run() -> Result<(), String> {
     let mut event_loop: EventLoop<App> = EventLoop::try_new().map_err(|e| e.to_string())?;
     let (tray_events, tray_receiver) = channel::channel::<TrayEvent>();
     let tray_commands = tray::spawn(tray_events);
+    let (system_events, system_receiver) = channel::channel::<SystemEvent>();
+    let config_notify = system_bus::spawn(system_events);
     let mut app = App::new(&globals, &qh, event_loop.handle(), tray_commands)?;
     insert_clock_timer(&event_loop)?;
     insert_text_watch(&event_loop)?;
+    insert_power_watch(&event_loop, config_notify);
     event_loop
         .handle()
         .insert_source(tray_receiver, |event, _, app| {
             if let ChannelEvent::Msg(event) = event {
                 app.on_tray_event(event);
+            }
+        })
+        .map_err(|e| e.to_string())?;
+    event_loop
+        .handle()
+        .insert_source(system_receiver, |event, _, app| {
+            if let ChannelEvent::Msg(event) = event {
+                app.on_system_event(event);
             }
         })
         .map_err(|e| e.to_string())?;
@@ -182,6 +194,17 @@ fn insert_text_watch(event_loop: &EventLoop<App>) -> Result<(), String> {
         })
         .map(drop)
         .map_err(|e| e.to_string())
+}
+
+fn insert_power_watch(event_loop: &EventLoop<App>, notify: UnboundedSender<()>) {
+    let Some(dir) = power_inhibit::config_dir() else { return };
+    let Some(fd) = watch::watch_dir_writes(&dir) else { return };
+    let raw_fd = fd.as_raw_fd();
+    let _ = event_loop.handle().insert_source(Generic::new(fd, Interest::READ, Mode::Level), move |_, _, _| {
+        watch::drain(raw_fd);
+        let _ = notify.unbounded_send(());
+        Ok(PostAction::Continue)
+    });
 }
 
 /// Candidate files for an item that ships its own icon directory.
@@ -260,7 +283,7 @@ impl App {
 
     fn refresh_clock(&mut self) {
         let clock = clock::now();
-        let status = status::read();
+        let status = status::Status { bluetooth: self.status.bluetooth, ..status::read() };
         if clock == self.clock && status == self.status {
             return;
         }
@@ -268,6 +291,26 @@ impl App {
         self.status = status;
         self.draw_bar();
         self.draw_popup();
+    }
+
+    fn on_system_event(&mut self, event: SystemEvent) {
+        match event {
+            SystemEvent::WifiChanged => {
+                let wifi = status::read_wifi();
+                if wifi == self.status.wifi {
+                    return;
+                }
+                self.status.wifi = wifi;
+                self.draw_bar();
+            }
+            SystemEvent::Bluetooth(bluetooth) => {
+                if bluetooth == self.status.bluetooth {
+                    return;
+                }
+                self.status.bluetooth = bluetooth;
+                self.draw_bar();
+            }
+        }
     }
 
     fn resize_bar(&mut self, logical_width: u32) {

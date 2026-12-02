@@ -5,6 +5,7 @@
 use crate::autostart::{self, AutostartState};
 use crate::bluetooth::{self, BluetoothState};
 use crate::model::{Command, Hit, Model, Page, Prompt};
+use crate::power::{self, PowerState};
 use crate::render;
 use crate::theme::{DEFAULT_HEIGHT, DEFAULT_WIDTH, MIN_HEIGHT, MIN_WIDTH, ROW_HEIGHT};
 use crate::ui::{self, Layout, Painter};
@@ -68,6 +69,7 @@ const APP_ID: &str = "lowram-settings";
 enum Msg {
     Wifi(WifiState),
     Bluetooth(BluetoothState),
+    Power(PowerState),
     Autostart(AutostartState),
     Finished { result: Result<String, String>, refresh: Page },
     ScanFinished(Page),
@@ -275,6 +277,7 @@ impl App {
         match self.model.page {
             Page::Wifi => self.spawn(|| Msg::Wifi(wifi::read_state())),
             Page::Bluetooth => self.spawn(|| Msg::Bluetooth(bluetooth::read_state())),
+            Page::Power => self.spawn(|| Msg::Power(power::read_state())),
             Page::Autostart if self.autostart_in_flight => {}
             Page::Autostart => {
                 self.autostart_in_flight = true;
@@ -321,7 +324,7 @@ impl App {
             match page {
                 Page::Wifi => wifi::rescan(),
                 Page::Bluetooth => bluetooth::scan(),
-                Page::Autostart => {}
+                Page::Power | Page::Autostart => {}
             }
             Msg::ScanFinished(page)
         });
@@ -338,6 +341,10 @@ impl App {
             }
             Msg::Bluetooth(state) if self.model.bluetooth.as_ref() != Some(&state) => {
                 self.model.bluetooth = Some(state);
+                self.draw();
+            }
+            Msg::Power(state) if self.model.power.as_ref() != Some(&state) => {
+                self.model.power = Some(state);
                 self.draw();
             }
             Msg::Autostart(state) if self.model.autostart.as_ref() != Some(&state) => {
@@ -358,7 +365,7 @@ impl App {
                 }
                 self.draw();
             }
-            Msg::Wifi(_) | Msg::Bluetooth(_) | Msg::Autostart(_) => {}
+            Msg::Wifi(_) | Msg::Bluetooth(_) | Msg::Power(_) | Msg::Autostart(_) => {}
         }
     }
 
@@ -418,6 +425,14 @@ impl App {
             Command::UnitStop(unit) => {
                 self.finish_later(Page::Autostart, format!("Stopped {unit}"), move || autostart::stop_unit(&unit));
             }
+            Command::PowerSetProfile(profile) => {
+                self.finish_later(Page::Power, format!("Switched to {}", profile.label()), move || power::set_active_profile(profile));
+            }
+            Command::PowerSetLidClose { profile, stay_awake } => {
+                let action = if stay_awake { "stays awake" } else { "suspends" };
+                let message = format!("{}: {action} when lid is closed", profile.label());
+                self.finish_later(Page::Power, message, move || power::set_lid_action(profile, stay_awake));
+            }
         }
         self.draw();
     }
@@ -462,7 +477,7 @@ impl App {
                     Msg::ScanFinished(Page::Bluetooth)
                 });
             }
-            Page::Autostart => return,
+            Page::Power | Page::Autostart => return,
         }
         self.model.prompt = None;
         self.refresh_soon();

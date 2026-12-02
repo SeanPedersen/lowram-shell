@@ -1,5 +1,6 @@
-//! Battery and Wi-Fi state shown in the power button, read from sysfs / procfs (no D-Bus, no polling
-//! thread: refreshed on the minute tick and before the menu opens).
+//! Battery, Wi-Fi and Bluetooth state shown in the top bar.
+//! Battery and Wi-Fi are read from sysfs / procfs; Wi-Fi refreshes both on the minute tick and
+//! immediately on NetworkManager D-Bus signals, while Bluetooth is tracked reactively via BlueZ.
 
 use std::fs;
 use std::path::Path;
@@ -28,13 +29,21 @@ pub enum Wifi {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Bluetooth {
+    Off,
+    On,
+    Connected,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Status {
     pub battery: Option<Battery>,
     pub wifi: Wifi,
+    pub bluetooth: Bluetooth,
 }
 
 pub fn read() -> Status {
-    Status { battery: read_battery(), wifi: read_wifi() }
+    Status { battery: read_battery(), wifi: read_wifi(), bluetooth: Bluetooth::Off }
 }
 
 fn read_trimmed(path: &Path) -> Option<String> {
@@ -51,7 +60,7 @@ fn read_battery() -> Option<Battery> {
     Some(Battery { percent, charging })
 }
 
-fn read_wifi() -> Wifi {
+pub fn read_wifi() -> Wifi {
     let Some(interface) = wireless_interfaces().into_iter().next() else { return Wifi::Absent };
     let is_up = read_trimmed(&Path::new(NET_DIR).join(&interface).join("operstate")).is_some_and(|state| state == "up");
     if !is_up {
@@ -89,6 +98,13 @@ pub fn wifi_icon_name(wifi: Wifi) -> Option<&'static str> {
         Wifi::Connected(45..65) => Some("network-wireless-signal-ok-symbolic"),
         Wifi::Connected(65..85) => Some("network-wireless-signal-good-symbolic"),
         Wifi::Connected(_) => Some("network-wireless-signal-excellent-symbolic"),
+    }
+}
+
+pub fn bluetooth_icon_name(bluetooth: Bluetooth) -> Option<&'static str> {
+    match bluetooth {
+        Bluetooth::Off => None,
+        Bluetooth::On | Bluetooth::Connected => Some("bluetooth-active-symbolic"),
     }
 }
 

@@ -2,7 +2,7 @@
 
 use crate::theme::{BAR_HEIGHT, FONT_FAMILY, ICON_DIRS};
 use crate::ui::{self, Content, Painter};
-use crate::{bartext, calendar, calendar_ui, clock, status};
+use crate::{bartext, calendar, calendar_ui, clock, status, system_bus};
 use gfx::{Fonts, Icons, Pixmap};
 use std::path::PathBuf;
 
@@ -17,7 +17,8 @@ pub fn dump_png(path: &str) -> Result<(), String> {
     let clock = clock::now();
     let live_text = bartext::read();
     let text = if live_text.is_empty() { PREVIEW_TEXT } else { live_text.as_str() };
-    let status = status::read();
+    let mut status = status::read();
+    status.bluetooth = system_bus::read_bluetooth_once();
     let layout = ui::layout(PREVIEW_WIDTH, &fonts, &clock, &status, 0);
     let mut pixmap = Pixmap::new((PREVIEW_WIDTH * PREVIEW_SCALE) as u32, (BAR_HEIGHT as f32 * PREVIEW_SCALE) as u32)
         .ok_or("pixmap size")?;

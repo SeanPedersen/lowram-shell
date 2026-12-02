@@ -2,7 +2,7 @@
 //! the screen (independent of the text width), power button right.
 
 use crate::clock::ClockText;
-use crate::status::{self, Battery, Status};
+use crate::status::{self, Battery, Bluetooth, Status};
 use crate::theme::*;
 use gfx::draw::{Area, fill_rounded};
 use gfx::{Fonts, Icons, Pixmap, Weight};
@@ -32,6 +32,7 @@ pub struct Layout {
     /// Click target of the power button: extends to the right screen edge and the full bar height.
     pub power_hit: Area,
     /// Left edges of the power button contents (`None` when that part is not shown).
+    pub bluetooth_x: Option<f32>,
     pub wifi_x: Option<f32>,
     pub battery_x: Option<f32>,
     pub battery_text_x: f32,
@@ -48,12 +49,14 @@ pub fn layout(width: f32, fonts: &Fonts, clock: &ClockText, status: &Status, tra
     let power_y = (BAR_HEIGHT as f32 - POWER_BUTTON_SIZE) / 2.0;
     let icon = STATUS_ICON_SIZE as f32;
     let battery_text_width = status.battery.map_or(0.0, |b| fonts.measure(Weight::Bold, STATUS_TEXT_SIZE, &battery_label(b)));
+    let bluetooth_width = status::bluetooth_icon_name(status.bluetooth).map_or(0.0, |_| icon + POWER_ITEM_GAP);
     let wifi_width = status::wifi_icon_name(status.wifi).map_or(0.0, |_| icon + POWER_ITEM_GAP);
     let battery_width = status.battery.map_or(0.0, |_| icon + STATUS_ICON_GAP + battery_text_width + POWER_ITEM_GAP);
-    let power_width = (2.0 * POWER_BUTTON_PADDING_X + wifi_width + battery_width + POWER_ICON_SIZE as f32).max(POWER_BUTTON_SIZE);
+    let power_width = (2.0 * POWER_BUTTON_PADDING_X + bluetooth_width + wifi_width + battery_width + POWER_ICON_SIZE as f32).max(POWER_BUTTON_SIZE);
     let power_x = width - POWER_BUTTON_RIGHT_MARGIN - power_width;
     let content_x = power_x + POWER_BUTTON_PADDING_X;
-    let battery_x = content_x + wifi_width;
+    let wifi_x = content_x + bluetooth_width;
+    let battery_x = wifi_x + wifi_width;
     let slot_y = (BAR_HEIGHT as f32 - TRAY_SLOT_SIZE) / 2.0;
     let slot_pitch = TRAY_SLOT_SIZE + TRAY_SLOT_GAP;
     let tray: Vec<Area> = (0..tray_count)
@@ -67,7 +70,8 @@ pub fn layout(width: f32, fonts: &Fonts, clock: &ClockText, status: &Status, tra
         date_x: time_x + time_width + CLOCK_PART_GAP,
         power: Area::new(power_x, power_y, power_width, POWER_BUTTON_SIZE),
         power_hit: Area::new(power_x, 0.0, width - power_x, BAR_HEIGHT as f32),
-        wifi_x: (wifi_width > 0.0).then_some(content_x),
+        bluetooth_x: (bluetooth_width > 0.0).then_some(content_x),
+        wifi_x: (wifi_width > 0.0).then_some(wifi_x),
         battery_x: (battery_width > 0.0).then_some(battery_x),
         battery_text_x: battery_x + icon + STATUS_ICON_GAP,
         power_icon_x: power_x + power_width - POWER_BUTTON_PADDING_X - POWER_ICON_SIZE as f32,
@@ -135,18 +139,25 @@ pub fn paint(painter: &mut Painter, layout: &Layout, content: &Content, hover: O
     if hover == Some(Target::Power) {
         fill_rounded(pixmap, power, POWER_BUTTON_RADIUS * scale, button_hover());
     }
-    let draw_icon = |icons: &mut Icons, pixmap: &mut Pixmap, name: &str, x: f32, size: u32| {
+    let draw_icon = |icons: &mut Icons, pixmap: &mut Pixmap, name: &str, x: f32, size: u32, tint: gfx::Color| {
         let size_px = size * scale as u32;
         let icon_y = (power.center_y() - size_px as f32 / 2.0).round() as i32;
-        icons.draw_tinted(pixmap, name, (x * scale).round() as i32, icon_y, size_px, foreground());
+        icons.draw_tinted(pixmap, name, (x * scale).round() as i32, icon_y, size_px, tint);
     };
+    if let (Some(x), Some(name)) = (layout.bluetooth_x, status::bluetooth_icon_name(content.status.bluetooth)) {
+        let tint = match content.status.bluetooth {
+            Bluetooth::Connected => accent(),
+            Bluetooth::On | Bluetooth::Off => bluetooth_idle(),
+        };
+        draw_icon(icons, pixmap, name, x, STATUS_ICON_SIZE, tint);
+    }
     if let (Some(x), Some(name)) = (layout.wifi_x, status::wifi_icon_name(content.status.wifi)) {
-        draw_icon(icons, pixmap, name, x, STATUS_ICON_SIZE);
+        draw_icon(icons, pixmap, name, x, STATUS_ICON_SIZE, foreground());
     }
     if let (Some(x), Some(battery)) = (layout.battery_x, content.status.battery) {
-        draw_icon(icons, pixmap, &status::battery_icon_name(battery), x, STATUS_ICON_SIZE);
+        draw_icon(icons, pixmap, &status::battery_icon_name(battery), x, STATUS_ICON_SIZE, foreground());
         let top = centered_top(fonts, Weight::Bold, STATUS_TEXT_SIZE) * scale;
         fonts.draw(pixmap, Weight::Bold, STATUS_TEXT_SIZE * scale, layout.battery_text_x * scale, top, foreground(), &battery_label(battery));
     }
-    draw_icon(icons, pixmap, POWER_ICON_NAME, layout.power_icon_x, POWER_ICON_SIZE);
+    draw_icon(icons, pixmap, POWER_ICON_NAME, layout.power_icon_x, POWER_ICON_SIZE, foreground());
 }

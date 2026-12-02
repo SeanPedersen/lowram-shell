@@ -3,7 +3,7 @@
 use crate::model::{Model, Page, RowKind};
 use crate::theme::{DEFAULT_HEIGHT, DEFAULT_WIDTH, FONT_FAMILY, FONT_SIZE};
 use crate::ui::{self, Painter};
-use crate::{autostart, bluetooth, wifi};
+use crate::{autostart, bluetooth, power, wifi};
 use gfx::{Fonts, Icons, Pixmap};
 use std::path::PathBuf;
 
@@ -32,6 +32,7 @@ pub fn dump_png(page: Page, with_prompt: bool, expand: bool, path: &str) -> Resu
     let mut model = Model::new(page);
     model.wifi = Some(wifi::read_state());
     model.bluetooth = Some(bluetooth::read_state());
+    model.power = Some(power::read_state());
     model.set_autostart(autostart::read_state());
     if with_prompt {
         let secured = model.wifi.as_ref().and_then(|w| w.networks.iter().find(|n| n.secured && !n.saved));

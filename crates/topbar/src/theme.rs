@@ -37,6 +37,9 @@ pub fn foreground() -> Color {
 pub fn muted() -> Color {
     rgba(255, 255, 255, 0.70)
 }
+pub fn bluetooth_idle() -> Color {
+    rgba(255, 255, 255, 0.45)
+}
 pub fn button_hover() -> Color {
     rgba(255, 255, 255, 0.10)
 }

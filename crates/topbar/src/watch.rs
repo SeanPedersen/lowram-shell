@@ -13,6 +13,17 @@ pub fn watch_writes(path: &Path) -> Option<OwnedFd> {
         std::fs::create_dir_all(path.parent()?).ok()?;
         std::fs::write(path, "").ok()?;
     }
+    add_watch(path, libc::IN_CLOSE_WRITE)
+}
+
+/// Creates the directory when missing and watches it for file writes, renames and removals.
+/// Watching the directory stays valid across atomic save-and-rename updates.
+pub fn watch_dir_writes(dir: &Path) -> Option<OwnedFd> {
+    std::fs::create_dir_all(dir).ok()?;
+    add_watch(dir, libc::IN_CLOSE_WRITE | libc::IN_MOVED_TO | libc::IN_DELETE)
+}
+
+fn add_watch(path: &Path, mask: u32) -> Option<OwnedFd> {
     let c_path = CString::new(path.as_os_str().as_encoded_bytes()).ok()?;
     // SAFETY: plain syscalls; the descriptor returned by `inotify_init1` is owned exactly once.
     unsafe {
@@ -21,7 +32,7 @@ pub fn watch_writes(path: &Path) -> Option<OwnedFd> {
             return None;
         }
         let owned = OwnedFd::from_raw_fd(fd);
-        (libc::inotify_add_watch(owned.as_raw_fd(), c_path.as_ptr(), libc::IN_CLOSE_WRITE) >= 0).then_some(owned)
+        (libc::inotify_add_watch(owned.as_raw_fd(), c_path.as_ptr(), mask) >= 0).then_some(owned)
     }
 }
 
