@@ -229,6 +229,11 @@ impl App {
     }
 
     fn on_toplevels_changed(&mut self) {
+        // Apps installed while the dock runs need their entry for icon, launching and pinning.
+        if self.index.refresh() {
+            let ids: Vec<String> = self.favorites.iter().map(|favorite| favorite.id.clone()).collect();
+            self.favorites = items::favorites_to_items(&ids, &self.index);
+        }
         self.items = items::assign_windows(&self.favorites, &self.toplevels, &self.index);
         self.visibility.set_covered(toplevels::any_window_open(&self.toplevels));
         self.sync_surfaces();

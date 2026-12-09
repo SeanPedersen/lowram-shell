@@ -1,6 +1,7 @@
 //! Freedesktop `.desktop` entry lookup: index of application files and a minimal parser.
 
 use std::path::{Path, PathBuf};
+use std::time::SystemTime;
 
 #[derive(Clone, Debug, Default)]
 pub struct DesktopEntry {
@@ -13,6 +14,12 @@ pub struct DesktopEntry {
 
 pub struct DesktopIndex {
     files: Vec<(String, PathBuf)>,
+    /// Modification time per application dir at scan time; installs and removals change it.
+    dir_stamps: Vec<Option<SystemTime>>,
+}
+
+fn modification_times(dirs: &[PathBuf]) -> Vec<Option<SystemTime>> {
+    dirs.iter().map(|dir| std::fs::metadata(dir).and_then(|meta| meta.modified()).ok()).collect()
 }
 
 fn application_dirs() -> Vec<PathBuf> {
@@ -57,7 +64,7 @@ mod tests {
 
     fn index_of(stems: &[&str]) -> DesktopIndex {
         let files = stems.iter().map(|stem| (stem.to_lowercase(), PathBuf::from(format!("/nonexistent/{stem}.desktop")))).collect();
-        DesktopIndex { files }
+        DesktopIndex { files, dir_stamps: Vec::new() }
     }
 
     #[test]
@@ -117,8 +124,10 @@ pub fn parse(path: &Path) -> Option<DesktopEntry> {
 
 impl DesktopIndex {
     pub fn scan() -> Self {
+        let dirs = application_dirs();
+        let dir_stamps = modification_times(&dirs);
         let mut files = Vec::new();
-        for dir in application_dirs() {
+        for dir in dirs {
             let Ok(listing) = std::fs::read_dir(&dir) else { continue };
             for item in listing.flatten() {
                 let path = item.path();
@@ -128,7 +137,16 @@ impl DesktopIndex {
                 }
             }
         }
-        Self { files }
+        Self { files, dir_stamps }
+    }
+
+    /// Rescans if apps were installed or removed since the last scan; true when it did.
+    pub fn refresh(&mut self) -> bool {
+        if modification_times(&application_dirs()) == self.dir_stamps {
+            return false;
+        }
+        *self = Self::scan();
+        true
     }
 
     /// Finds an entry by file name (case-insensitive); the first directory in the search order wins.
