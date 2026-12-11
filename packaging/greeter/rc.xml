@@ -1,0 +1,17 @@
+<?xml version="1.0"?>
+<!-- Compositor config for the login screen only. -->
+<labwc_config>
+  <keyboard>
+    <!-- Listing any keybind without <default /> turns labwc's built-in shortcuts off. -->
+    <keybind key="W-F12">
+      <action name="None" />
+    </keybind>
+  </keyboard>
+  <libinput>
+    <device category="touchpad">
+      <naturalScroll>yes</naturalScroll>
+      <tap>yes</tap>
+      <clickMethod>clickfinger</clickMethod>
+    </device>
+  </libinput>
+</labwc_config>

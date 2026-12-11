@@ -2,6 +2,7 @@
 //! rounded shapes, text (variable fonts) and symbolic/colour SVG icons on a `tiny_skia::Pixmap`.
 
 pub mod app_icons;
+pub mod clock;
 pub mod draw;
 pub mod icons;
 pub mod text;

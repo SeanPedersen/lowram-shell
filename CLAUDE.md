@@ -29,6 +29,14 @@ Low-RAM & CPU Rust replacements for GTK/Python/Qt shell components on labwc (wlr
   - UX: cards top-right below the top bar (`Layer::Top`, so fullscreen windows cover them), newest first, at most 4 visible (`model::MAX_VISIBLE`); a "N more · Clear all" footer from 3 notifications on. Card = icon (images rounded) + app name + bold summary (2 lines) + body (4 lines, word-wrapped via `gfx::Fonts::wrap`) + up to 3 action buttons; an always-visible × in the top-right corner (faint, brightens on card hover). Left click on the card runs the `default` action (else dismisses), middle/right click dismisses. Critical = red border, never expires. Timeouts (-1 = default): low 4 s, normal 6 s, 10 s with actions; they start only once a card is visible, pause while the pointer is over the stack and resume with a 2 s grace.
   - `bus.rs` zbus server on a worker thread (parses hints, decodes icons, emits signals sent back from the main loop; ActivationToken → ActionInvoked → NotificationClosed order), `model.rs` pure stack/deadline logic (unit-tested), `ui.rs` pure layout/paint/hit-test, `icon.rs` icon resolution, `markup.rs` tag stripping + entity decoding, `app.rs` Wayland + calloop (one layer surface for the whole stack, input region = cards only, xdg-activation token per action click so the app may raise its window; surface freed when empty, one expiry timer only while something can expire), `render.rs` fonts and `notifications --dump out.png` (sample stack at 2x).
 
+- `crates/auth-ui` — login UI shared by lock screen and greeter, shown on `ext-session-lock` surfaces (one per output). `state.rs` pure model/input → `Command`, `ui.rs` pure layout/paint/hit-test, `shell.rs` Wayland + calloop (blanks screens via `wlr-output-power-management`), `backdrop.rs` wallpaper kept as a tiny blurred thumbnail, `secret.rs` zeroed fixed-capacity password buffer. A binary implements `Controller` (password check). Fully keyboard operable: Tab/Shift+Tab through controls, arrows in user list and menus, Enter/Space activates, Esc closes (`Model::focus`, `None` = text field).
+
+- `crates/lock` — `lowram-lock` (`pam.rs` own libpam FFI, service `system-auth`; wallpaper from the running `swaybg`). `--daemon` (`daemon/`): `ext-idle-notify` idle lock (defaults: battery 5 min, AC never, matching the user's GNOME `lock-by-power-source`), logind `PrepareForSleep` with a delay inhibitor, `Session.Lock`; it spawns the locker and waits for `locked` on stdout. Config `~/.config/lowram-shell/lock.conf`. `--check-password` (prompts without echo; the PAM binding is unit-tested via `pam_start_confdir`), `--dump shield|prompt|error|power out.png`.
+
+- `crates/greeter` — `lowram-greeter` for greetd (replaces the GDM greeter), hosted by a bare labwc. `greetd.rs` IPC + dialogue (unit-tested with a scripted transport), `sessions.rs` Wayland sessions only (started through the user's login shell; no built-in default session: last used per user, else first by name; `install.sh` seeds it from GDM's AccountsService choice), `users.rs`, `memory.rs` (`/var/cache/lowram-greeter/state`). `--dump users|prompt|error|power|sessions out.png`. System files in `packaging/greeter/`. The VT shows through during the greeter → session handoff, so `session.sh` blanks it and both compositors log to the journal (`systemd-cat`).
+
+- Testing lock/greeter: never lock the live session while developing; run them in a headless labwc (`WLR_BACKENDS=headless`, private `XDG_RUNTIME_DIR`). Wrong-password tests hit real PAM: `pam_faillock` locks the account (including sudo) for 10 min after 3 failures, so send at most one per 15 min or use the scripted greetd transport.
+
 ## Usage
 
 - `system-menu --preload` start resident and hidden (login); `system-menu` toggles (starts visible if none is running).
@@ -45,6 +53,8 @@ Rust 2024, cargo workspace, `smithay-client-toolkit` 0.20 (0.21 dropped the `del
 ## Measured (PSS)
 
 Python/GTK4 system-menu: ~58 MB, Rust: ~4 MB. ironbar ~61 MB + dock-hotspot ~44 MB + dock-intellihide ~8 MB, Rust dock: ~4 MB. swayosd-server ~88 MB RSS replaced by ~0 MB extra in system-menu (resident ~3.5 MB PSS with OSD visible).
+
+Greeter: ~7 MB PSS and locker: ~11 MB PSS (headless 1280x720; buffers grow with resolution), lock daemon ~2.4 MB. Login screen peak for the whole greeter user slice (cgroup, real hardware): 384 MB, GDM's: 1.1 GB.
 
 Settings window: ~6 MB PSS while open (0 when closed; not resident).
 

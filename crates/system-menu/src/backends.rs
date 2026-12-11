@@ -19,7 +19,7 @@ pub const MAX_VOLUME_PERCENT: f32 = 100.0;
 const UPOWER_DISPLAY_DEVICE: &str = "/org/freedesktop/UPower/devices/DisplayDevice";
 pub const PROFILE_CYCLE: [&str; 3] = ["balanced", "performance", "power-saver"];
 const SETTINGS_PROGRAM: &str = "lowram-settings";
-const SCREEN_LOCKERS: [&str; 3] = ["swaylock", "gtklock", "hyprlock"];
+const SCREEN_LOCKERS: [&str; 4] = ["lowram-lock", "swaylock", "gtklock", "hyprlock"];
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Volume {
@@ -326,8 +326,8 @@ pub fn available_power_actions() -> Vec<PowerAction> {
         action("Restart", "system-reboot-symbolic", &["systemctl", "reboot"], true),
         action("Power Off", "system-shutdown-symbolic", &["systemctl", "poweroff"], true),
     ];
-    if let Some(locker) = SCREEN_LOCKERS.into_iter().find(|name| command_exists(name)) {
-        actions.insert(0, action("Lock", "system-lock-screen-symbolic", &[locker], false));
+    if let Some(locker) = SCREEN_LOCKERS.into_iter().map(sibling_binary).find(|program| command_exists(program)) {
+        actions.insert(0, action("Lock", "system-lock-screen-symbolic", &[&locker], false));
     }
     actions
 }

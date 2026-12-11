@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/gfx", "crates/system-menu", "crates/dock", "crates/topbar", "crates/settings", "crates/notifications"]
+members = ["crates/gfx", "crates/system-menu", "crates/dock", "crates/topbar", "crates/settings", "crates/notifications", "crates/auth-ui", "crates/lock", "crates/greeter"]
 
 [profile.release]
 opt-level = "s"
@@ -19,4 +19,8 @@ opt-level = 3
 [profile.release.package.ab_glyph_rasterizer]
 opt-level = 3
 [profile.release.package.gfx]
+opt-level = 3
+[profile.release.package.auth-ui]
+opt-level = 3
+[profile.release.package.zune-jpeg]
 opt-level = 3

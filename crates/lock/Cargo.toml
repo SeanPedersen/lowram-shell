@@ -1,0 +1,17 @@
+[package]
+name = "lock"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+auth-ui = { version = "0.1.0", path = "../auth-ui" }
+futures-util = "0.3.34"
+gfx = { version = "0.1.0", path = "../gfx" }
+libc = "0.2"
+wayland-client = "0.31.15"
+wayland-protocols = { version = "0.32", features = ["client", "staging"] }
+zbus = "6.5.0"
+
+[[bin]]
+name = "lowram-lock"
+path = "src/main.rs"

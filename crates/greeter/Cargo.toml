@@ -1,0 +1,13 @@
+[package]
+name = "greeter"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+auth-ui = { version = "0.1.0", path = "../auth-ui" }
+gfx = { version = "0.1.0", path = "../gfx" }
+serde_json = "1"
+
+[[bin]]
+name = "lowram-greeter"
+path = "src/main.rs"
