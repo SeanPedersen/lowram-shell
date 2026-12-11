@@ -1,9 +1,12 @@
 //! Application icon lookup (icon theme dirs, hicolor, pixmaps) with a per-size cache.
+//! Cached icons remember their source file, so `revalidate` can drop the outdated ones without
+//! watching the icon dirs or repeating the theme lookup.
 
 use crate::icons::load_image;
 use tiny_skia::Pixmap;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::time::SystemTime;
 
 const THEMES: [&str; 2] = ["Papirus-Dark", "hicolor"];
 const SIZE_DIRS: [u32; 11] = [16, 22, 24, 32, 42, 48, 64, 96, 128, 192, 256];
@@ -11,9 +14,31 @@ const LARGE_SIZE_DIRS: [u32; 2] = [512, 1024];
 const EXTENSIONS: [&str; 2] = ["svg", "png"];
 const SYMBOLIC_DIR: &str = "symbolic";
 
+struct Source {
+    path: PathBuf,
+    modified: Option<SystemTime>,
+}
+
+struct CachedIcon {
+    /// `None` when the lookup found no file.
+    source: Option<Source>,
+    image: Option<Pixmap>,
+}
+
+impl CachedIcon {
+    /// Misses are never current, so icons installed later are found.
+    fn is_current(&self) -> bool {
+        self.source.as_ref().is_some_and(|source| modification_time(&source.path) == source.modified)
+    }
+}
+
 pub struct AppIcons {
     roots: Vec<PathBuf>,
-    cache: HashMap<(String, u32), Option<Pixmap>>,
+    cache: HashMap<(String, u32), CachedIcon>,
+}
+
+fn modification_time(path: &Path) -> Option<SystemTime> {
+    std::fs::metadata(path).and_then(|meta| meta.modified()).ok()
 }
 
 fn icon_roots() -> Vec<PathBuf> {
@@ -74,11 +99,18 @@ impl AppIcons {
         if self.cache.contains_key(&key) {
             return;
         }
-        let image = self.locate(name, size_px).and_then(|path| load_image(&path, size_px));
-        self.cache.insert(key, image);
+        // Stamped before reading: a write racing with the load is caught by the next revalidation.
+        let source = self.locate(name, size_px).map(|path| Source { modified: modification_time(&path), path });
+        let image = source.as_ref().and_then(|source| load_image(&source.path, size_px));
+        self.cache.insert(key, CachedIcon { source, image });
+    }
+
+    /// Forgets icons whose file changed or vanished, and earlier misses; `ensure` reloads them.
+    pub fn revalidate(&mut self) {
+        self.cache.retain(|_, icon| icon.is_current());
     }
 
     pub fn get(&self, name: &str, size_px: u32) -> Option<&Pixmap> {
-        self.cache.get(&(name.to_owned(), size_px)).and_then(Option::as_ref)
+        self.cache.get(&(name.to_owned(), size_px)).and_then(|icon| icon.image.as_ref())
     }
 }

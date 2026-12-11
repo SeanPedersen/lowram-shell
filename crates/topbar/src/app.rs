@@ -435,6 +435,9 @@ impl App {
     fn on_tray_event(&mut self, event: TrayEvent) {
         match event {
             TrayEvent::Upsert(item) => {
+                if !self.tray_items.iter().any(|existing| existing.key == item.key) {
+                    self.app_icons.revalidate();
+                }
                 let icon = self.render_tray_icon(&item.icon);
                 match self.tray_items.iter().position(|existing| existing.key == item.key) {
                     Some(index) => {

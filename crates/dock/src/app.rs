@@ -984,6 +984,10 @@ impl Dispatch<ZwlrForeignToplevelHandleV1, ()> for App {
             Event::Title { title } => state.toplevels[position].title = title,
             Event::State { state: packed } => state.toplevels[position].set_pending_states(&packed),
             Event::Done => {
+                // A new window may belong to an updated app; later commits (title, focus) skip the check.
+                if !state.toplevels[position].done {
+                    state.icons.revalidate();
+                }
                 state.toplevels[position].commit();
                 state.on_toplevels_changed();
             }
