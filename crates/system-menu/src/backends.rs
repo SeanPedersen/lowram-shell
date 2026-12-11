@@ -254,8 +254,10 @@ pub fn read_bluetooth() -> Toggle {
 }
 
 pub fn set_bluetooth(enabled: bool) {
+    // Off is an rfkill soft block: systemd-rfkill restores it after a reboot, whereas BlueZ
+    // forgets `power off` and powers the adapter up again on boot.
     if !enabled {
-        fire(&["bluetoothctl", "power", "off"]);
+        fire(&["rfkill", "block", "bluetooth"]);
         return;
     }
     // BlueZ cannot power an rfkill soft-blocked adapter, so the unblock has to finish first.

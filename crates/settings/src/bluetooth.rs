@@ -161,11 +161,14 @@ pub fn read_state() -> BluetoothState {
 }
 
 pub fn set_powered(powered: bool) -> Result<(), String> {
-    // BlueZ cannot power an rfkill soft-blocked adapter. A failure here surfaces through `power on`.
-    if powered {
-        cmd::run(RFKILL, &["unblock", "bluetooth"], None, QUICK_TIMEOUT);
+    // Off is an rfkill soft block: systemd-rfkill restores it after a reboot, whereas BlueZ
+    // forgets `power off` and powers the adapter up again on boot.
+    if !powered {
+        return outcome(cmd::run(RFKILL, &["block", "bluetooth"], None, QUICK_TIMEOUT));
     }
-    outcome(cmd::run(BLUETOOTHCTL, &["power", if powered { "on" } else { "off" }], None, QUICK_TIMEOUT))
+    // BlueZ cannot power a soft-blocked adapter. A failure here surfaces through `power on`.
+    cmd::run(RFKILL, &["unblock", "bluetooth"], None, QUICK_TIMEOUT);
+    outcome(cmd::run(BLUETOOTHCTL, &["power", "on"], None, QUICK_TIMEOUT))
 }
 
 /// Blocks for the scan duration; run on a worker thread.
