@@ -472,10 +472,8 @@ impl App {
             }
             Page::Bluetooth => {
                 self.model.bluetooth = Some(BluetoothState { powered: enable, devices: Vec::new() });
-                self.spawn(move || {
-                    bluetooth::set_powered(enable);
-                    Msg::ScanFinished(Page::Bluetooth)
-                });
+                let success = format!("Bluetooth {}", if enable { "on" } else { "off" });
+                self.finish_later(Page::Bluetooth, success, move || bluetooth::set_powered(enable));
             }
             Page::Power | Page::Autostart => return,
         }

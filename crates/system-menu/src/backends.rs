@@ -1,6 +1,6 @@
 //! System state readers and actions behind the quick-settings popover.
 //!
-//! Thin wrappers over wpctl, nmcli, bluetoothctl, powerprofilesctl, upower and
+//! Thin wrappers over wpctl, nmcli, bluetoothctl, rfkill, powerprofilesctl, upower and
 //! systemctl. Readers are pure parsers over command output; writers are
 //! fire-and-forget so the UI never blocks.
 
@@ -254,7 +254,15 @@ pub fn read_bluetooth() -> Toggle {
 }
 
 pub fn set_bluetooth(enabled: bool) {
-    fire(&["bluetoothctl", "power", if enabled { "on" } else { "off" }]);
+    if !enabled {
+        fire(&["bluetoothctl", "power", "off"]);
+        return;
+    }
+    // BlueZ cannot power an rfkill soft-blocked adapter, so the unblock has to finish first.
+    thread::spawn(|| {
+        read("rfkill", &["unblock", "bluetooth"]);
+        fire(&["bluetoothctl", "power", "on"]);
+    });
 }
 
 pub fn read_power_profile() -> String {

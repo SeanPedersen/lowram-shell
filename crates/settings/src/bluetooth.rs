@@ -3,6 +3,7 @@
 use crate::cmd::{self, CONNECT_TIMEOUT, QUICK_TIMEOUT};
 
 const BLUETOOTHCTL: &str = "bluetoothctl";
+const RFKILL: &str = "rfkill";
 pub const SCAN_SECONDS: &str = "15";
 
 /// Extra properties from `bluetoothctl info`; only read for paired devices.
@@ -159,8 +160,12 @@ pub fn read_state() -> BluetoothState {
     BluetoothState { powered, devices }
 }
 
-pub fn set_powered(powered: bool) {
-    cmd::run(BLUETOOTHCTL, &["power", if powered { "on" } else { "off" }], None, QUICK_TIMEOUT);
+pub fn set_powered(powered: bool) -> Result<(), String> {
+    // BlueZ cannot power an rfkill soft-blocked adapter. A failure here surfaces through `power on`.
+    if powered {
+        cmd::run(RFKILL, &["unblock", "bluetooth"], None, QUICK_TIMEOUT);
+    }
+    outcome(cmd::run(BLUETOOTHCTL, &["power", if powered { "on" } else { "off" }], None, QUICK_TIMEOUT))
 }
 
 /// Blocks for the scan duration; run on a worker thread.
