@@ -49,6 +49,7 @@ pub enum Command {
     WifiConnect(String),
     WifiPrompt(String),
     WifiDisconnect(String),
+    WifiSignIn,
     WifiForget(String),
     BluetoothConnect(String),
     BluetoothDisconnect(String),
@@ -88,6 +89,8 @@ pub struct Row {
     pub icon: &'static str,
     pub title: String,
     pub detail: String,
+    /// Small symbol leading the detail line.
+    pub detail_icon: Option<&'static str>,
     /// Label/value pairs shown when the row is expanded via its info button.
     pub details: Vec<(String, String)>,
     /// Adds a "Password" line to the details; the value is fetched on demand.
@@ -104,6 +107,7 @@ impl Row {
             kind: RowKind::Section,
             key: title.to_owned(),
             icon: "",
+            detail_icon: None,
             title: title.to_owned(),
             detail: String::new(),
             details: Vec::new(),
@@ -295,6 +299,7 @@ fn wifi_details(network: &Network) -> Vec<(String, String)> {
 
 fn wifi_row(network: &Network) -> Row {
     let state = match (network.connected, network.saved) {
+        (true, _) if network.needs_sign_in => "Sign-in required",
         (true, _) => "Connected",
         (_, true) => "Saved",
         _ => "Available",
@@ -304,10 +309,14 @@ fn wifi_row(network: &Network) -> Row {
     let band = network.band().filter(|_| !network.connected);
     let detail = [Some(state), Some(security.as_str()), band].into_iter().flatten().collect::<Vec<_>>().join(" · ");
     let mut buttons = Vec::new();
+    if network.needs_sign_in {
+        buttons.push(RowButton { label: "Sign in", command: Command::WifiSignIn });
+    }
     if network.connected {
         buttons.push(RowButton { label: "Disconnect", command: Command::WifiDisconnect(network.ssid.clone()) });
     }
-    if network.saved {
+    // A third button would squeeze out the title; Forget returns after signing in.
+    if network.saved && !network.needs_sign_in {
         buttons.push(RowButton { label: "Forget", command: Command::WifiForget(network.ssid.clone()) });
     }
     let primary = match (network.connected, network.saved || !network.secured) {
@@ -319,6 +328,7 @@ fn wifi_row(network: &Network) -> Row {
         kind: RowKind::Item,
         key: network.ssid.clone(),
         icon: network.signal_icon(),
+        detail_icon: Some(network.lock_icon()),
         title: network.ssid.clone(),
         detail,
         details: wifi_details(network),
@@ -395,6 +405,7 @@ fn bluetooth_row(device: &Device) -> Row {
         kind: RowKind::Item,
         key: address,
         icon: device.icon(),
+        detail_icon: None,
         title: device.name.clone(),
         detail,
         details: bluetooth_details(device),
@@ -429,6 +440,7 @@ fn power_profile_row(state: &PowerState, profile: PowerProfile) -> Row {
         kind: RowKind::Item,
         key: format!("power:profile:{}", profile.id()),
         icon: profile.icon(),
+        detail_icon: None,
         title: profile.label().to_owned(),
         detail: detail.to_owned(),
         details: Vec::new(),
@@ -467,6 +479,7 @@ fn power_lid_row(state: &PowerState, profile: PowerProfile) -> Row {
         kind: RowKind::Item,
         key: format!("power:lid:{}", profile.id()),
         icon: "computer-symbolic",
+        detail_icon: None,
         title: "Stay awake when lid is closed".to_owned(),
         detail: detail.to_owned(),
         details,
@@ -555,6 +568,7 @@ fn autostart_row(entry: &Entry) -> Row {
         kind: RowKind::Item,
         key: format!("{:?}:{}", entry.source, entry.id),
         icon: source_icon(entry.source),
+        detail_icon: None,
         title: entry.name.clone(),
         detail,
         details: autostart_details(entry),

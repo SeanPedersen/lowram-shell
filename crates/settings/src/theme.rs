@@ -38,6 +38,8 @@ pub const ICON_BUTTON: f32 = 36.0;
 pub const PILL_RADIUS: f32 = 99.0;
 
 pub const ICON_SIZE: f32 = 18.0;
+pub const DETAIL_ICON_SIZE: f32 = 12.0;
+pub const DETAIL_ICON_GAP: f32 = 4.0;
 pub const ICON_TEXT_GAP: f32 = 14.0;
 
 pub const SWITCH_WIDTH: f32 = 48.0;

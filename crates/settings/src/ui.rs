@@ -253,7 +253,11 @@ impl Painter<'_> {
     }
 
     fn icon(&mut self, name: &str, center_x: f32, center_y: f32, color: Color) {
-        let size = (ICON_SIZE * self.scale).round() as u32;
+        self.sized_icon(name, center_x, center_y, ICON_SIZE, color);
+    }
+
+    fn sized_icon(&mut self, name: &str, center_x: f32, center_y: f32, side: f32, color: Color) {
+        let size = (side * self.scale).round() as u32;
         let x = (center_x * self.scale).round() as i32 - size as i32 / 2;
         let y = (center_y * self.scale).round() as i32 - size as i32 / 2;
         self.icons.draw_tinted(self.pixmap, name, x, y, size, color);
@@ -385,8 +389,14 @@ fn paint_item(p: &mut Painter, model: &Model, row: &Row, placed: &RowLayout) {
     let title = p.fonts.ellipsize(Weight::Bold, FONT_SIZE, &row.title, max_width);
     p.label(Weight::Bold, FONT_SIZE, text_x, top, text(), &title);
     let detail_top = top + p.fonts.line_height(Weight::Bold, FONT_SIZE);
-    let detail = p.fonts.ellipsize(Weight::Regular, detail_size, &row.detail, max_width);
-    p.label(Weight::Regular, detail_size, text_x, detail_top, with_alpha(text(), DETAIL_OPACITY), &detail);
+    let detail_color = with_alpha(text(), DETAIL_OPACITY);
+    let detail_inset = row.detail_icon.map_or(0.0, |_| DETAIL_ICON_SIZE + DETAIL_ICON_GAP);
+    if let Some(icon) = row.detail_icon {
+        let icon_y = detail_top + p.fonts.line_height(Weight::Regular, detail_size) / 2.0;
+        p.sized_icon(icon, text_x + DETAIL_ICON_SIZE / 2.0, icon_y, DETAIL_ICON_SIZE, detail_color);
+    }
+    let detail = p.fonts.ellipsize(Weight::Regular, detail_size, &row.detail, max_width - detail_inset);
+    p.label(Weight::Regular, detail_size, text_x + detail_inset, detail_top, detail_color, &detail);
 
     for (index, button_area) in &placed.buttons {
         let hit = Hit::Button(placed.index, *index);

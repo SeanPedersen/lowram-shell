@@ -2,6 +2,7 @@
 //! Passwords go through stdin (`nmcli --ask`), never argv.
 
 use crate::cmd::{self, CONNECT_TIMEOUT, QUICK_TIMEOUT};
+use std::process::{Command, Stdio};
 
 const NMCLI: &str = "nmcli";
 const WIFI_CONNECTION_TYPE: &str = "802-11-wireless";
@@ -11,7 +12,11 @@ const SIGNAL_OK: u32 = 25;
 
 const BAND_5_GHZ_FROM_MHZ: u32 = 4900;
 const BAND_6_GHZ_FROM_MHZ: u32 = 5925;
+/// Plain HTTP, so a captive portal can redirect it to its welcome page.
+const PORTAL_PROBE_URL: &str = "http://nmcheck.gnome.org/";
 const OPEN_SECURITY_MARKER: &str = "--";
+/// Enhanced Open (and its transition mode): encrypted, but without any credentials.
+const PASSWORDLESS_FLAGS: [&str; 3] = [OPEN_SECURITY_MARKER, "OWE", "OWE-TM"];
 
 /// Runtime IPv4 configuration of the active connection.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -25,6 +30,7 @@ pub struct LinkInfo {
 pub struct Network {
     pub ssid: String,
     pub signal: u32,
+    /// Joining needs a password or credentials.
     pub secured: bool,
     pub connected: bool,
     pub saved: bool,
@@ -36,6 +42,8 @@ pub struct Network {
     pub rate: String,
     pub autoconnect: bool,
     pub link: Option<LinkInfo>,
+    /// Associated, but the internet is blocked until a welcome page is confirmed.
+    pub needs_sign_in: bool,
 }
 
 /// A saved Wi-Fi profile.
@@ -43,6 +51,7 @@ pub struct Network {
 pub struct Profile {
     pub name: String,
     pub autoconnect: bool,
+    pub active: bool,
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -53,7 +62,10 @@ pub struct WifiState {
 
 impl Network {
     pub fn security_label(&self) -> &str {
-        if self.secured { &self.security } else { "None (open)" }
+        if self.secured {
+            return &self.security;
+        }
+        if self.security.contains("OWE") { "Enhanced Open (no password)" } else { "None (open)" }
     }
 
     /// Strongest protocol only, e.g. `WPA2 Enterprise`; the full flags go in the details.
@@ -90,6 +102,10 @@ impl Network {
         }
     }
 
+    pub fn lock_icon(&self) -> &'static str {
+        if self.secured { "changes-prevent-symbolic" } else { "changes-allow-symbolic" }
+    }
+
     pub fn signal_icon(&self) -> &'static str {
         match self.signal {
             SIGNAL_EXCELLENT.. => "network-wireless-signal-excellent-symbolic",
@@ -118,12 +134,20 @@ pub fn split_terse(line: &str) -> Vec<String> {
     fields
 }
 
+fn needs_password(security: &str) -> bool {
+    !security.split_whitespace().all(|flag| PASSWORDLESS_FLAGS.contains(&flag))
+}
+
 /// Input: `IN-USE:BSSID:SSID:CHAN:FREQ:RATE:SIGNAL:SECURITY` lines. Keeps the strongest
-/// entry per SSID, connected first, then by signal.
+/// entry per SSID, connected first, then by signal. The in-use entry is named after its
+/// active profile: Enhanced Open transition mode associates with a hidden twin SSID.
 pub fn parse_networks(output: &str, saved: &[Profile]) -> Vec<Network> {
     let mut networks: Vec<Network> = Vec::new();
+    let active = saved.iter().find(|profile| profile.active);
     for fields in output.lines().map(split_terse) {
         let [in_use, bssid, ssid, channel, frequency, rate, signal, security] = fields.as_slice() else { continue };
+        let connected = in_use == "*";
+        let ssid = active.filter(|_| connected).map_or(ssid, |profile| &profile.name);
         if ssid.is_empty() {
             continue;
         }
@@ -132,8 +156,8 @@ pub fn parse_networks(output: &str, saved: &[Profile]) -> Vec<Network> {
         let candidate = Network {
             ssid: ssid.clone(),
             signal: signal.parse().unwrap_or(0),
-            secured: !security.is_empty() && security != OPEN_SECURITY_MARKER,
-            connected: in_use == "*",
+            secured: needs_password(security),
+            connected,
             saved: profile.is_some(),
             security: security.to_owned(),
             bssid: bssid.clone(),
@@ -142,6 +166,7 @@ pub fn parse_networks(output: &str, saved: &[Profile]) -> Vec<Network> {
             rate: rate.clone(),
             autoconnect: profile.is_some_and(|profile| profile.autoconnect),
             link: None,
+            needs_sign_in: false,
         };
         match networks.iter_mut().find(|n| n.ssid == candidate.ssid) {
             Some(existing) if existing.connected => {}
@@ -154,14 +179,14 @@ pub fn parse_networks(output: &str, saved: &[Profile]) -> Vec<Network> {
     networks
 }
 
-/// Input: `NAME:TYPE:AUTOCONNECT` lines; returns the Wi-Fi profiles.
+/// Input: `NAME:TYPE:AUTOCONNECT:ACTIVE` lines; returns the Wi-Fi profiles.
 pub fn parse_saved(output: &str) -> Vec<Profile> {
     output
         .lines()
         .map(split_terse)
         .filter_map(|fields| match fields.as_slice() {
-            [name, kind, autoconnect] if kind == WIFI_CONNECTION_TYPE => {
-                Some(Profile { name: name.clone(), autoconnect: autoconnect == "yes" })
+            [name, kind, autoconnect, active] if kind == WIFI_CONNECTION_TYPE => {
+                Some(Profile { name: name.clone(), autoconnect: autoconnect == "yes", active: active == "yes" })
             }
             _ => None,
         })
@@ -189,15 +214,42 @@ pub fn read_state() -> WifiState {
     if !enabled {
         return WifiState { enabled, networks: Vec::new() };
     }
-    let saved = parse_saved(&cmd::read(NMCLI, &["-t", "-f", "NAME,TYPE,AUTOCONNECT", "connection", "show"]));
+    let saved = parse_saved(&cmd::read(NMCLI, &["-t", "-f", "NAME,TYPE,AUTOCONNECT,ACTIVE", "connection", "show"]));
     let fields = "IN-USE,BSSID,SSID,CHAN,FREQ,RATE,SIGNAL,SECURITY";
     let listing = cmd::read(NMCLI, &["-t", "-f", fields, "device", "wifi", "list", "--rescan", "no"]);
     let mut networks = parse_networks(&listing, &saved);
     if let Some(active) = networks.iter_mut().find(|network| network.connected) {
         let output = cmd::read(NMCLI, &["-t", "-f", "IP4.ADDRESS,IP4.GATEWAY,IP4.DNS", "connection", "show", "id", &active.ssid]);
         active.link = parse_link(&output);
+        active.needs_sign_in = is_blocked(&cmd::read(NMCLI, &["networking", "connectivity"]));
     }
     WifiState { enabled, networks }
+}
+
+/// NetworkManager connectivity states of a link without working internet.
+fn is_blocked(connectivity: &str) -> bool {
+    matches!(connectivity.trim(), "portal" | "limited")
+}
+
+/// Opens the welcome page in the browser; does not wait for it.
+pub fn open_sign_in_page() -> Result<(), String> {
+    Command::new("xdg-open")
+        .arg(PORTAL_PROBE_URL)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .map(drop)
+        .map_err(|error| format!("Cannot open a browser: {error}"))
+}
+
+/// Probes the fresh connection and opens the welcome page if it is blocked.
+pub fn sign_in_if_blocked() -> Result<(), String> {
+    let state = cmd::run(NMCLI, &["networking", "connectivity", "check"], None, QUICK_TIMEOUT);
+    if !is_blocked(&state.text) {
+        return Ok(());
+    }
+    open_sign_in_page()
 }
 
 pub fn rescan() {
@@ -253,7 +305,7 @@ mod tests {
     }
 
     fn profile(name: &str) -> Profile {
-        Profile { name: name.to_owned(), autoconnect: true }
+        Profile { name: name.to_owned(), autoconnect: true, active: false }
     }
 
     #[test]
@@ -278,9 +330,30 @@ mod tests {
     }
 
     #[test]
+    fn enhanced_open_needs_no_password() {
+        for security in ["", "--", "OWE", "OWE-TM"] {
+            assert!(!needs_password(security), "{security}");
+        }
+        for security in ["WEP", "WPA2", "WPA2 WPA3", "WPA2 802.1X"] {
+            assert!(needs_password(security), "{security}");
+        }
+    }
+
+    #[test]
+    fn names_hidden_twin_after_its_active_profile() {
+        let listing = concat!(
+            "*:aa\\:01:Cafe-owe-tr:1:2412 MHz:54 Mbit/s:60:OWE\n",
+            " :aa\\:02:Cafe:1:2412 MHz:54 Mbit/s:90:OWE-TM\n",
+        );
+        let networks = parse_networks(listing, &[Profile { active: true, ..profile("Cafe") }]);
+        assert_eq!(networks.len(), 1);
+        assert!(networks[0].ssid == "Cafe" && networks[0].connected && networks[0].saved);
+    }
+
+    #[test]
     fn picks_wifi_profiles_only() {
-        let saved = parse_saved("Home:802-11-wireless:yes\nvpn:tun:yes\nCafe:802-11-wireless:no\n");
-        assert_eq!(saved, [profile("Home"), Profile { name: "Cafe".to_owned(), autoconnect: false }]);
+        let saved = parse_saved("Home:802-11-wireless:yes:no\nvpn:tun:yes:yes\nCafe:802-11-wireless:no:no\n");
+        assert_eq!(saved, [profile("Home"), Profile { name: "Cafe".to_owned(), autoconnect: false, active: false }]);
     }
 
     #[test]

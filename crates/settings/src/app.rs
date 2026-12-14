@@ -390,6 +390,9 @@ impl App {
                 self.model.status = None;
             }
             Command::WifiConnect(ssid) => self.connect_wifi(&ssid, None),
+            Command::WifiSignIn => {
+                self.finish_later(Page::Wifi, "Opened the sign-in page".to_owned(), wifi::open_sign_in_page);
+            }
             Command::WifiDisconnect(ssid) => {
                 self.finish_later(Page::Wifi, format!("Disconnected from {ssid}"), move || wifi::disconnect(&ssid));
             }
@@ -451,7 +454,10 @@ impl App {
         let Some(network) = network else { return };
         self.model.set_status(format!("Connecting to {ssid}…"), false);
         let success = format!("Connected to {ssid}");
-        self.finish_later(Page::Wifi, success, move || wifi::connect(&network, password.as_deref()));
+        self.finish_later(Page::Wifi, success, move || {
+            wifi::connect(&network, password.as_deref())?;
+            wifi::sign_in_if_blocked()
+        });
     }
 
     fn submit_prompt(&mut self) {
