@@ -16,10 +16,16 @@ pub struct Output {
 
 /// Runs a command, optionally feeding `stdin_text`, and kills it after `timeout`.
 pub fn run(program: &str, args: &[&str], stdin_text: Option<&str>, timeout: Duration) -> Output {
+    run_with_env(program, args, &[], stdin_text, timeout)
+}
+
+/// `run` with extra environment variables, e.g. `LC_ALL=C` for messages that are matched as text.
+pub fn run_with_env(program: &str, args: &[&str], env: &[(&str, &str)], stdin_text: Option<&str>, timeout: Duration) -> Output {
     let failed = Output { success: false, text: String::new() };
     let stdin = if stdin_text.is_some() { Stdio::piped() } else { Stdio::null() };
     let spawned = Command::new(program)
         .args(args)
+        .envs(env.iter().copied())
         .stdin(stdin)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())

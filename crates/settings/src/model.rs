@@ -132,14 +132,19 @@ pub enum Hit {
     Reveal(usize),
     Copy(usize),
     PromptField,
+    PromptReveal,
     PromptConnect,
     PromptCancel,
 }
 
-#[derive(Clone, Debug, Default)]
+/// Inline password entry under one Wi-Fi row. The typed text lives only here and is moved
+/// out on submit, so a later attempt always starts from an empty field.
+#[derive(Debug, Default)]
 pub struct Prompt {
     pub ssid: String,
     pub password: String,
+    /// Eye toggle: show the typed characters instead of dots.
+    pub show_password: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -159,6 +164,8 @@ pub struct Model {
     pub scroll: [f32; PAGES.len()],
     pub scanning: [bool; PAGES.len()],
     pub prompt: Option<Prompt>,
+    /// SSID of the Wi-Fi connection attempt in flight; NetworkManager runs one at a time.
+    pub wifi_connecting: Option<String>,
     /// Key of the row whose details are open (one at a time).
     pub expanded: Option<String>,
     /// SSID and password currently shown in clear text.
@@ -180,6 +187,7 @@ impl Model {
             scroll: [0.0; PAGES.len()],
             scanning: [false; PAGES.len()],
             prompt: None,
+            wifi_connecting: None,
             expanded: None,
             revealed: None,
             status: None,
@@ -588,12 +596,99 @@ impl Model {
 }
 
 impl Prompt {
+    pub fn new(ssid: &str) -> Self {
+        Self { ssid: ssid.to_owned(), ..Self::default() }
+    }
+
     pub fn insert(&mut self, text: &str) {
         self.password.extend(text.chars().filter(|c| !c.is_control()));
     }
 
     pub fn backspace(&mut self) {
         self.password.pop();
+    }
+}
+
+/// Password prompt lifecycle. Invariant: keystrokes only reach a prompt that is on screen
+/// and not waiting for its connection, and a prompt never outlives its network row.
+impl Model {
+    fn listed_network(&self, ssid: &str) -> Option<&Network> {
+        self.wifi.as_ref()?.networks.iter().find(|network| network.ssid == ssid)
+    }
+
+    /// Personal-security networks that are not connected; 802.1X needs more than a password.
+    fn accepts_password(&self, ssid: &str) -> bool {
+        self.listed_network(ssid).is_some_and(|network| network.secured && !network.connected && !network.security.contains("802.1X"))
+    }
+
+    pub fn open_prompt(&mut self, ssid: &str) {
+        self.prompt = Some(Prompt::new(ssid));
+        self.status = None;
+    }
+
+    pub fn prompt_waiting(&self) -> bool {
+        self.prompt.as_ref().is_some_and(|prompt| self.wifi_connecting.as_deref() == Some(prompt.ssid.as_str()))
+    }
+
+    /// The prompt keystrokes may edit: on the Wi-Fi page, its row listed, not connecting.
+    pub fn editable_prompt(&mut self) -> Option<&mut Prompt> {
+        let editable = self.page == Page::Wifi
+            && !self.prompt_waiting()
+            && self.prompt.as_ref().is_some_and(|prompt| self.listed_network(&prompt.ssid).is_some());
+        if !editable {
+            return None;
+        }
+        self.prompt.as_mut()
+    }
+
+    /// Validates and moves the typed password out (the field is empty afterwards).
+    /// Returns the SSID and password to connect with, or a message to show instead.
+    pub fn submit_prompt(&mut self) -> Result<(String, String), String> {
+        if let Some(ssid) = &self.wifi_connecting {
+            return Err(format!("Still connecting to {ssid}…"));
+        }
+        let Some(prompt) = self.prompt.as_ref() else { return Err("No password prompt open".to_owned()) };
+        let Some(network) = self.listed_network(&prompt.ssid) else { return Err(format!("{} is out of range", prompt.ssid)) };
+        if let Some(problem) = crate::wifi::password_problem(&network.security, &prompt.password) {
+            return Err(problem.to_owned());
+        }
+        let prompt = self.prompt.as_mut().expect("checked above");
+        let password = std::mem::take(&mut prompt.password);
+        let ssid = prompt.ssid.clone();
+        self.wifi_connecting = Some(ssid.clone());
+        Ok((ssid, password))
+    }
+
+    /// New scan results: a prompt whose network vanished is dropped (unless still connecting),
+    /// so no hidden prompt keeps collecting keystrokes.
+    pub fn set_wifi(&mut self, state: WifiState) {
+        self.wifi = Some(state);
+        let orphaned = self.prompt.as_ref().is_some_and(|prompt| self.listed_network(&prompt.ssid).is_none());
+        if orphaned && !self.prompt_waiting() {
+            self.prompt = None;
+        }
+    }
+
+    pub fn wifi_connected(&mut self, ssid: &str) {
+        self.wifi_connecting = None;
+        if self.prompt.as_ref().is_some_and(|prompt| prompt.ssid == ssid) {
+            self.prompt = None;
+        }
+    }
+
+    /// Re-arms an open prompt for this network with an empty field; a saved network whose key
+    /// was rejected gets a fresh prompt, unless the user is already typing for another one.
+    pub fn wifi_failed(&mut self, ssid: &str, wrong_password: bool) {
+        self.wifi_connecting = None;
+        if let Some(prompt) = &mut self.prompt {
+            if prompt.ssid == ssid {
+                prompt.password.clear();
+            }
+            return;
+        }
+        if wrong_password && self.accepts_password(ssid) {
+            self.prompt = Some(Prompt::new(ssid));
+        }
     }
 }
 
@@ -667,6 +762,78 @@ mod tests {
         let titles = |listed: &[String]| autostart_rows(&state, listed).into_iter().map(|row| row.title).collect::<Vec<_>>();
         assert_eq!(titles(&[]), ["labwc autostart", "dock", "systemd user units", "b.service"]);
         assert_eq!(titles(&["a.service".to_owned()]), ["labwc autostart", "dock", "systemd user units", "a.service", "b.service"]);
+    }
+
+    fn wifi_model(networks: Vec<Network>) -> Model {
+        let mut model = Model::new(Page::Wifi);
+        model.set_wifi(WifiState { enabled: true, networks });
+        model
+    }
+
+    fn secured(ssid: &str) -> Network {
+        Network { security: "WPA2".to_owned(), ..network(ssid, false, false, true) }
+    }
+
+    fn type_password(model: &mut Model, text: &str) {
+        model.editable_prompt().expect("prompt editable").insert(text);
+    }
+
+    #[test]
+    fn failed_attempt_leaves_an_empty_field_for_the_next_password() {
+        let mut model = wifi_model(vec![secured("Cafe")]);
+        model.open_prompt("Cafe");
+        type_password(&mut model, "wrongpass1");
+        assert_eq!(model.submit_prompt(), Ok(("Cafe".to_owned(), "wrongpass1".to_owned())));
+        assert!(model.editable_prompt().is_none(), "no typing while connecting");
+        model.wifi_failed("Cafe", true);
+        type_password(&mut model, "rightpass2");
+        assert_eq!(model.submit_prompt(), Ok(("Cafe".to_owned(), "rightpass2".to_owned())));
+        model.wifi_connected("Cafe");
+        assert!(model.prompt.is_none() && model.wifi_connecting.is_none());
+    }
+
+    #[test]
+    fn submit_is_refused_while_connecting_or_invalid() {
+        let mut model = wifi_model(vec![secured("Cafe"), secured("Bar")]);
+        model.open_prompt("Cafe");
+        type_password(&mut model, "short");
+        assert!(model.submit_prompt().is_err());
+        assert_eq!(model.prompt.as_ref().map(|p| p.password.as_str()), Some("short"), "kept for correction");
+        type_password(&mut model, "enough");
+        assert!(model.submit_prompt().is_ok());
+        model.open_prompt("Bar");
+        type_password(&mut model, "barpassword");
+        assert_eq!(model.submit_prompt(), Err("Still connecting to Cafe…".to_owned()));
+    }
+
+    #[test]
+    fn prompt_of_a_vanished_network_is_dropped() {
+        let mut model = wifi_model(vec![secured("Cafe")]);
+        model.open_prompt("Cafe");
+        type_password(&mut model, "secret12");
+        model.set_wifi(WifiState { enabled: true, networks: Vec::new() });
+        assert!(model.prompt.is_none());
+        assert!(model.editable_prompt().is_none());
+    }
+
+    #[test]
+    fn rejected_saved_key_asks_for_the_password() {
+        let saved = Network { saved: true, ..secured("Home") };
+        let mut model = wifi_model(vec![saved, secured("Cafe")]);
+        model.wifi_connecting = Some("Home".to_owned());
+        model.wifi_failed("Home", true);
+        assert_eq!(model.prompt.as_ref().map(|p| p.ssid.as_str()), Some("Home"));
+        model.open_prompt("Cafe");
+        model.wifi_failed("Home", true);
+        assert_eq!(model.prompt.as_ref().map(|p| p.ssid.as_str()), Some("Cafe"), "does not steal the open prompt");
+    }
+
+    #[test]
+    fn enterprise_networks_are_not_reprompted() {
+        let enterprise = Network { saved: true, security: "WPA2 802.1X".to_owned(), ..secured("Work") };
+        let mut model = wifi_model(vec![enterprise]);
+        model.wifi_failed("Work", true);
+        assert!(model.prompt.is_none());
     }
 
     #[test]

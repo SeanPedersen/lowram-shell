@@ -23,6 +23,10 @@ pub const ROW_PADDING_X: f32 = 16.0;
 pub const SECTION_HEIGHT: f32 = 38.0;
 pub const PROMPT_HEIGHT: f32 = 56.0;
 pub const PROMPT_FIELD_PADDING_X: f32 = 14.0;
+/// Gap between the eye toggle and the field edge.
+pub const PROMPT_REVEAL_INSET: f32 = 3.0;
+pub const PROMPT_REVEAL_GAP: f32 = 6.0;
+pub const PROMPT_HINT_OPACITY: f32 = 0.4;
 
 pub const INFO_BUTTON: f32 = 28.0;
 pub const DETAIL_LINE_HEIGHT: f32 = 26.0;

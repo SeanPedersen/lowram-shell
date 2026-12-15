@@ -3,6 +3,7 @@
 
 use crate::cmd::{self, CONNECT_TIMEOUT, QUICK_TIMEOUT};
 use std::process::{Command, Stdio};
+use std::time::Duration;
 
 const NMCLI: &str = "nmcli";
 const WIFI_CONNECTION_TYPE: &str = "802-11-wireless";
@@ -15,6 +16,18 @@ const BAND_6_GHZ_FROM_MHZ: u32 = 5925;
 /// Plain HTTP, so a captive portal can redirect it to its welcome page.
 const PORTAL_PROBE_URL: &str = "http://nmcheck.gnome.org/";
 const OPEN_SECURITY_MARKER: &str = "--";
+/// nmcli gives up on its own before `CONNECT_TIMEOUT` kills it, so it can still clean up.
+const NMCLI_WAIT: Duration = Duration::from_secs(30);
+const _: () = assert!(NMCLI_WAIT.as_secs() < CONNECT_TIMEOUT.as_secs(), "nmcli must time out before it is killed");
+/// Connect errors are matched as text, so nmcli must not translate them.
+const UNTRANSLATED: (&str, &str) = ("LC_ALL", "C");
+/// Lower-case nmcli/NetworkManager texts of a rejected or missing key.
+const AUTH_FAILURE_MARKERS: [&str; 3] = ["secrets were required", "no-secrets", "802-11-wireless-security.psk"];
+/// Security flags whose personal mode uses a WPA pre-shared key.
+const WPA_PSK_FLAGS: [&str; 2] = ["WPA1", "WPA2"];
+const WPA_MIN_LEN: usize = 8;
+const WPA_MAX_LEN: usize = 63;
+const WPA_HEX_KEY_LEN: usize = 64;
 /// Enhanced Open (and its transition mode): encrypted, but without any credentials.
 const PASSWORDLESS_FLAGS: [&str; 3] = [OPEN_SECURITY_MARKER, "OWE", "OWE-TM"];
 
@@ -268,13 +281,144 @@ fn outcome(output: cmd::Output) -> Result<(), String> {
     if output.success { Ok(()) } else { Err(first_line(&output.text)) }
 }
 
-/// Saved networks reuse their profile; others are created, using `password` if given.
-pub fn connect(network: &Network, password: Option<&str>) -> Result<(), String> {
-    if network.saved && password.is_none() {
-        return outcome(cmd::run(NMCLI, &["connection", "up", "id", &network.ssid], None, CONNECT_TIMEOUT));
+/// Why joining a network failed. `WrongPassword` lets the UI ask for the password again.
+#[derive(Clone, Debug, PartialEq)]
+pub enum ConnectError {
+    WrongPassword,
+    Failed(String),
+}
+
+impl ConnectError {
+    pub fn message(&self, ssid: &str) -> String {
+        match self {
+            Self::WrongPassword => format!("Wrong password for {ssid}"),
+            Self::Failed(reason) => format!("Cannot connect to {ssid}: {reason}"),
+        }
     }
-    let args = ["--ask", "device", "wifi", "connect", &network.ssid];
-    outcome(cmd::run(NMCLI, &args, password, CONNECT_TIMEOUT))
+}
+
+/// Saved networks reuse their profile; others are created, with `password` if given.
+pub fn connect(network: &Network, password: Option<&str>) -> Result<(), ConnectError> {
+    match password {
+        Some(password) => join_with_password(&network.ssid, password),
+        None if network.saved => activate_saved(&network.ssid),
+        None => join(&network.ssid, None),
+    }
+}
+
+/// A saved profile whose stored key is rejected fails fast ("secrets were required"): no
+/// agent is registered, so nothing can prompt or answer with stale input.
+fn activate_saved(ssid: &str) -> Result<(), ConnectError> {
+    let wait = NMCLI_WAIT.as_secs().to_string();
+    let result = connect_outcome(nmcli_untranslated(&["--wait", &wait, "connection", "up", "id", ssid], None));
+    if result.is_err() {
+        // `--wait` expiring leaves NetworkManager retrying in the background.
+        nmcli_untranslated(&["connection", "down", "id", ssid], None);
+    }
+    result
+}
+
+/// Joins with a freshly typed password, starting from a clean slate: nmcli's secret agent
+/// pre-fills its prompt with a profile's stored key, so the typed password would be appended
+/// to an old wrong one. A failed attempt leaves no profile behind (NetworkManager would keep
+/// retrying the wrong key, and the row would turn into a dead-end "Saved").
+fn join_with_password(ssid: &str, password: &str) -> Result<(), ConnectError> {
+    delete_profiles(ssid);
+    let result = join(ssid, Some(password));
+    if result.is_err() {
+        delete_profiles(ssid);
+    }
+    result
+}
+
+/// `nmcli device wifi connect` detects the security type; the password goes via stdin.
+fn join(ssid: &str, password: Option<&str>) -> Result<(), ConnectError> {
+    let wait = NMCLI_WAIT.as_secs().to_string();
+    let mut args = vec!["--wait", &wait, "device", "wifi", "connect", ssid];
+    if password.is_some() {
+        // Only with --ask does nmcli read the key from stdin (it never touches argv).
+        args.insert(0, "--ask");
+    }
+    connect_outcome(nmcli_untranslated(&args, password))
+}
+
+/// Every Wi-Fi profile for `ssid`, whatever its name ("Cafe", "Cafe 1", ...).
+fn delete_profiles(ssid: &str) {
+    for uuid in profile_uuids(ssid) {
+        nmcli_untranslated(&["connection", "delete", "uuid", &uuid], None);
+    }
+}
+
+fn profile_uuids(ssid: &str) -> Vec<String> {
+    let listing = cmd::read(NMCLI, &["-t", "-f", "UUID,TYPE", "connection", "show"]);
+    wifi_profile_uuids(&listing)
+        .into_iter()
+        .filter(|uuid| profile_ssid(&cmd::read(NMCLI, &["-g", "802-11-wireless.ssid", "connection", "show", "uuid", uuid])) == ssid)
+        .collect()
+}
+
+/// Input: `UUID:TYPE` lines.
+fn wifi_profile_uuids(listing: &str) -> Vec<String> {
+    listing
+        .lines()
+        .map(split_terse)
+        .filter_map(|fields| match fields.as_slice() {
+            [uuid, kind] if kind == WIFI_CONNECTION_TYPE && !uuid.is_empty() => Some(uuid.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+/// `-g` output escapes colons like terse mode; only the line break is nmcli's own.
+fn profile_ssid(output: &str) -> String {
+    let line = output.strip_suffix('\n').unwrap_or(output);
+    split_terse(line).concat()
+}
+
+fn nmcli_untranslated(args: &[&str], stdin_text: Option<&str>) -> cmd::Output {
+    cmd::run_with_env(NMCLI, args, &[UNTRANSLATED], stdin_text, CONNECT_TIMEOUT)
+}
+
+fn connect_outcome(output: cmd::Output) -> Result<(), ConnectError> {
+    if output.success {
+        return Ok(());
+    }
+    if output.text.trim().is_empty() {
+        return Err(ConnectError::Failed("timed out".to_owned()));
+    }
+    Err(classify_failure(&output.text))
+}
+
+/// Input: nmcli's untranslated stdout + stderr, which may start with its "Password:" prompt.
+fn classify_failure(text: &str) -> ConnectError {
+    let lower = text.to_lowercase();
+    if AUTH_FAILURE_MARKERS.iter().any(|marker| lower.contains(marker)) {
+        return ConnectError::WrongPassword;
+    }
+    let line = text.lines().find_map(|line| line.find("Error:").map(|at| &line[at..])).map_or_else(|| first_line(text), str::to_owned);
+    let reason = line.trim_start_matches("Error:").trim().trim_start_matches("Connection activation failed:").trim();
+    ConnectError::Failed(if reason.is_empty() { "unknown error".to_owned() } else { reason.trim_end_matches('.').to_owned() })
+}
+
+/// WPA(2) personal keys are 8–63 printable ASCII characters or 64 hex digits; NetworkManager
+/// rejects anything else before even trying. WPA3-only (SAE) and WEP only need some input.
+pub fn password_problem(security: &str, password: &str) -> Option<&'static str> {
+    if password.is_empty() {
+        return Some("Enter the password");
+    }
+    let uses_wpa_psk = security.split_whitespace().any(|flag| WPA_PSK_FLAGS.contains(&flag));
+    if !uses_wpa_psk {
+        return None;
+    }
+    let is_hex_key = password.len() == WPA_HEX_KEY_LEN && password.chars().all(|c| c.is_ascii_hexdigit());
+    let is_passphrase = (WPA_MIN_LEN..=WPA_MAX_LEN).contains(&password.len()) && password.chars().all(|c| c.is_ascii_graphic() || c == ' ');
+    if is_hex_key || is_passphrase {
+        return None;
+    }
+    if !password.is_ascii() {
+        return Some("WPA passwords use plain ASCII characters only");
+    }
+    Some("WPA passwords have 8 to 63 characters")
 }
 
 /// Stored pre-shared key of a saved profile, read on demand only (never during polling).
@@ -327,6 +471,44 @@ mod tests {
         assert_eq!(networks[1].security_label(), "None (open)");
         assert!(networks[2].saved && networks[2].autoconnect);
         assert_eq!(networks[2].band(), Some("2.4 GHz"));
+    }
+
+    #[test]
+    fn classifies_rejected_keys_as_wrong_password() {
+        let text = "Password: Error: Connection activation failed: Secrets were required, but not provided.\n";
+        assert_eq!(classify_failure(text), ConnectError::WrongPassword);
+        assert_eq!(classify_failure("Error: 802-11-wireless-security.psk: property is invalid.\n"), ConnectError::WrongPassword);
+    }
+
+    #[test]
+    fn other_failures_keep_a_readable_reason() {
+        let text = "Error: Connection activation failed: The Wi-Fi network could not be found.\n";
+        assert_eq!(classify_failure(text), ConnectError::Failed("The Wi-Fi network could not be found".to_owned()));
+        assert_eq!(classify_failure("Error: Timeout expired (30 seconds)\n"), ConnectError::Failed("Timeout expired (30 seconds)".to_owned()));
+    }
+
+    #[test]
+    fn lists_only_wifi_profile_uuids() {
+        let listing = "u1:802-11-wireless\nu2:loopback\nu3:802-11-wireless\n:802-11-wireless\n";
+        assert_eq!(wifi_profile_uuids(listing), ["u1", "u3"]);
+    }
+
+    #[test]
+    fn profile_ssid_resolves_escapes_and_keeps_spaces() {
+        assert_eq!(profile_ssid("My\\:Net \n"), "My:Net ");
+        assert_eq!(profile_ssid("Kotrübenkanal+\n"), "Kotrübenkanal+");
+    }
+
+    #[test]
+    fn validates_wpa_passwords_before_connecting() {
+        assert_eq!(password_problem("WPA2", ""), Some("Enter the password"));
+        assert!(password_problem("WPA2", "short").is_some());
+        assert!(password_problem("WPA1 WPA2", "pässwort123").is_some());
+        assert_eq!(password_problem("WPA2 WPA3", "correct horse"), None);
+        assert_eq!(password_problem("WPA2", &"a".repeat(64)), None);
+        assert!(password_problem("WPA2", &"g".repeat(64)).is_some());
+        assert_eq!(password_problem("WPA3", "short"), None);
+        assert_eq!(password_problem("WEP", "abcde"), None);
     }
 
     #[test]

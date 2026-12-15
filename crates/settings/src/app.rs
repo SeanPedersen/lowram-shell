@@ -4,12 +4,12 @@
 
 use crate::autostart::{self, AutostartState};
 use crate::bluetooth::{self, BluetoothState};
-use crate::model::{Command, Hit, Model, Page, Prompt};
+use crate::model::{Command, Hit, Model, Page};
 use crate::power::{self, PowerState};
 use crate::render;
 use crate::theme::{DEFAULT_HEIGHT, DEFAULT_WIDTH, MIN_HEIGHT, MIN_WIDTH, ROW_HEIGHT};
 use crate::ui::{self, Layout, Painter};
-use crate::wifi::{self, WifiState};
+use crate::wifi::{self, ConnectError, WifiState};
 use gfx::{Fonts, Icons, Pixmap};
 use smithay_client_toolkit::{
     compositor::{CompositorHandler, CompositorState},
@@ -74,6 +74,8 @@ enum Msg {
     Finished { result: Result<String, String>, refresh: Page },
     ScanFinished(Page),
     Password { ssid: String, result: Result<String, String> },
+    /// Ok carries the status text (it may mention a sign-in page that could not open).
+    WifiConnected { ssid: String, result: Result<String, ConnectError> },
 }
 
 struct Surface {
@@ -336,7 +338,7 @@ impl App {
         }
         match message {
             Msg::Wifi(state) if self.model.wifi.as_ref() != Some(&state) => {
-                self.model.wifi = Some(state);
+                self.model.set_wifi(state);
                 self.draw();
             }
             Msg::Bluetooth(state) if self.model.bluetooth.as_ref() != Some(&state) => {
@@ -365,16 +367,14 @@ impl App {
                 }
                 self.draw();
             }
+            Msg::WifiConnected { ssid, result } => self.on_wifi_connected(&ssid, result),
             Msg::Wifi(_) | Msg::Bluetooth(_) | Msg::Power(_) | Msg::Autostart(_) => {}
         }
     }
 
     fn on_finished(&mut self, result: Result<String, String>, refresh: Page) {
         match result {
-            Ok(text) => {
-                self.model.prompt = None;
-                self.model.set_status(text, false);
-            }
+            Ok(text) => self.model.set_status(text, false),
             Err(text) => self.model.set_status(text, true),
         }
         if refresh == self.model.page {
@@ -383,13 +383,27 @@ impl App {
         self.draw();
     }
 
+    fn on_wifi_connected(&mut self, ssid: &str, result: Result<String, ConnectError>) {
+        match result {
+            Ok(text) => {
+                self.model.wifi_connected(ssid);
+                self.model.set_status(text, false);
+            }
+            Err(error) => {
+                self.model.wifi_failed(ssid, error == ConnectError::WrongPassword);
+                self.model.set_status(error.message(ssid), true);
+            }
+        }
+        if self.model.page == Page::Wifi {
+            self.refresh();
+        }
+        self.draw();
+    }
+
     fn run_command(&mut self, command: Command) {
         match command {
-            Command::WifiPrompt(ssid) => {
-                self.model.prompt = Some(Prompt { ssid, password: String::new() });
-                self.model.status = None;
-            }
-            Command::WifiConnect(ssid) => self.connect_wifi(&ssid, None),
+            Command::WifiPrompt(ssid) => self.model.open_prompt(&ssid),
+            Command::WifiConnect(ssid) => self.connect_saved_or_open(&ssid),
             Command::WifiSignIn => {
                 self.finish_later(Page::Wifi, "Opened the sign-in page".to_owned(), wifi::open_sign_in_page);
             }
@@ -449,20 +463,37 @@ impl App {
         self.spawn(move || Msg::Finished { result: work().map(|()| success), refresh });
     }
 
+    fn connect_saved_or_open(&mut self, ssid: &str) {
+        if let Some(busy) = &self.model.wifi_connecting {
+            return self.model.set_status(format!("Still connecting to {busy}…"), true);
+        }
+        self.model.wifi_connecting = Some(ssid.to_owned());
+        self.connect_wifi(ssid, None);
+    }
+
+    /// Caller has set `model.wifi_connecting`; the result always clears it.
     fn connect_wifi(&mut self, ssid: &str, password: Option<String>) {
         let network = self.model.wifi.as_ref().and_then(|wifi| wifi.networks.iter().find(|n| n.ssid == ssid)).cloned();
-        let Some(network) = network else { return };
+        let Some(network) = network else {
+            self.model.wifi_failed(ssid, false);
+            return self.model.set_status(format!("{ssid} is out of range"), true);
+        };
         self.model.set_status(format!("Connecting to {ssid}…"), false);
-        let success = format!("Connected to {ssid}");
-        self.finish_later(Page::Wifi, success, move || {
-            wifi::connect(&network, password.as_deref())?;
-            wifi::sign_in_if_blocked()
+        let ssid = ssid.to_owned();
+        self.spawn(move || {
+            let result = wifi::connect(&network, password.as_deref()).map(|()| match wifi::sign_in_if_blocked() {
+                Ok(()) => format!("Connected to {ssid}"),
+                Err(error) => format!("Connected to {ssid}, but the sign-in page did not open: {error}"),
+            });
+            Msg::WifiConnected { ssid, result }
         });
     }
 
     fn submit_prompt(&mut self) {
-        let Some(prompt) = self.model.prompt.clone().filter(|prompt| !prompt.password.is_empty()) else { return };
-        self.connect_wifi(&prompt.ssid, Some(prompt.password));
+        match self.model.submit_prompt() {
+            Ok((ssid, password)) => self.connect_wifi(&ssid, Some(password)),
+            Err(problem) => self.model.set_status(problem, true),
+        }
         self.draw();
     }
 
@@ -494,6 +525,11 @@ impl App {
                 self.on_page_opened();
             }
             Hit::Page(_) | Hit::PromptField => {}
+            Hit::PromptReveal => {
+                if let Some(prompt) = self.model.prompt.as_mut() {
+                    prompt.show_password = !prompt.show_password;
+                }
+            }
             Hit::Toggle => self.toggle_radio(),
             Hit::Scan if self.model.page.has_radio() => self.start_scan(),
             Hit::Scan => self.refresh(),
@@ -588,20 +624,24 @@ impl App {
     }
 
     fn on_key(&mut self, event: KeyEvent) {
-        let Some(prompt) = self.model.prompt.as_mut() else {
+        if self.model.prompt.is_none() {
             if event.keysym == Keysym::Escape {
                 self.exit = true;
             }
             return;
-        };
+        }
         match event.keysym {
+            // Closing only hides the prompt; a running attempt still reports its result.
             Keysym::Escape => self.model.prompt = None,
             Keysym::Return | Keysym::KP_Enter => return self.submit_prompt(),
-            Keysym::BackSpace => prompt.backspace(),
-            _ => match event.utf8 {
-                Some(text) => prompt.insert(&text),
-                None => return,
-            },
+            keysym => {
+                let Some(prompt) = self.model.editable_prompt() else { return };
+                match (keysym, event.utf8) {
+                    (Keysym::BackSpace, _) => prompt.backspace(),
+                    (_, Some(text)) => prompt.insert(&text),
+                    (_, None) => return,
+                }
+            }
         }
         self.draw();
     }

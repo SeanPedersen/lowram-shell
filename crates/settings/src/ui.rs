@@ -11,6 +11,8 @@ use tiny_skia::Color;
 
 pub struct PromptLayout {
     pub field: Area,
+    /// Eye toggle at the right end of the field.
+    pub reveal: Area,
     pub connect: Area,
     pub cancel: Area,
 }
@@ -66,6 +68,9 @@ impl RowLayout {
             }
             if prompt.cancel.contains(x, y) {
                 return Some(Hit::PromptCancel);
+            }
+            if prompt.reveal.contains(x, y) {
+                return Some(Hit::PromptReveal);
             }
             if prompt.field.contains(x, y) {
                 return Some(Hit::PromptField);
@@ -125,7 +130,9 @@ fn layout_prompt(area: Area, fonts: &Fonts) -> PromptLayout {
     let cancel = Area::new(connect.x - BUTTON_GAP - cancel_w, button_y, cancel_w, BUTTON_HEIGHT);
     let field_x = area.x + ROW_PADDING_X;
     let field = Area::new(field_x, button_y, cancel.x - BUTTON_GAP - field_x, BUTTON_HEIGHT);
-    PromptLayout { field, connect, cancel }
+    let reveal_side = BUTTON_HEIGHT - 2.0 * PROMPT_REVEAL_INSET;
+    let reveal = Area::new(field.x + field.w - PROMPT_REVEAL_INSET - reveal_side, field.y + PROMPT_REVEAL_INSET, reveal_side, reveal_side);
+    PromptLayout { field, reveal, connect, cancel }
 }
 
 /// Clickable value part of the trailing "Password" line.
@@ -348,24 +355,45 @@ fn paint_button(p: &mut Painter, model: &Model, hit: Hit, area: Area, label: &st
     p.centered_label(Weight::Bold, size, label_x, area.center_y(), text(), label);
 }
 
-fn paint_prompt(p: &mut Painter, model: &Model, prompt: &PromptLayout) {
-    p.shape(prompt.field, PILL_RADIUS, field_background());
+/// The end of `text` that fits `max_width`: while typing, the caret end stays visible.
+fn fit_tail<'a>(fonts: &Fonts, size: f32, text: &'a str, max_width: f32) -> &'a str {
+    let mut starts = text.char_indices().map(|(at, _)| at);
+    starts.find(|&at| fonts.measure(Weight::Regular, size, &text[at..]) <= max_width).map_or("", |at| &text[at..])
+}
+
+fn paint_prompt(p: &mut Painter, model: &Model, layout: &PromptLayout) {
+    let Some(prompt) = &model.prompt else { return };
+    let waiting = model.prompt_waiting();
+    p.shape(layout.field, PILL_RADIUS, field_background());
     let size = FONT_SIZE;
-    let x = prompt.field.x + PROMPT_FIELD_PADDING_X;
-    let password = model.prompt.as_ref().map(|prompt| prompt.password.as_str()).unwrap_or_default();
-    let dots: String = password.chars().map(|_| PASSWORD_DOT).collect();
-    let max_width = prompt.field.w - 2.0 * PROMPT_FIELD_PADDING_X;
-    if dots.is_empty() {
-        let hint = with_alpha(text(), 0.4);
-        p.centered_label(Weight::Regular, size, x, prompt.field.center_y(), hint, "Password");
+    let x = layout.field.x + PROMPT_FIELD_PADDING_X;
+    let center_y = layout.field.center_y();
+    let max_width = layout.reveal.x - PROMPT_REVEAL_GAP - x;
+    let hint = with_alpha(text(), PROMPT_HINT_OPACITY);
+    if waiting {
+        p.centered_label(Weight::Regular, size, x, center_y, hint, "Connecting…");
+    } else {
+        let masked: String;
+        let content = if prompt.show_password {
+            prompt.password.as_str()
+        } else {
+            masked = prompt.password.chars().map(|_| PASSWORD_DOT).collect();
+            masked.as_str()
+        };
+        if content.is_empty() {
+            p.centered_label(Weight::Regular, size, x, center_y, hint, "Password");
+        }
+        let shown = fit_tail(p.fonts, size, content, max_width);
+        p.centered_label(Weight::Regular, size, x, center_y, text(), shown);
+        let caret_x = x + p.fonts.measure(Weight::Regular, size, shown);
+        let caret_h = p.fonts.line_height(Weight::Regular, size);
+        p.shape(Area::new(caret_x, center_y - caret_h / 2.0, CARET_WIDTH, caret_h), 0.0, text());
     }
-    let shown = p.fonts.ellipsize(Weight::Regular, size, &dots, max_width);
-    p.centered_label(Weight::Regular, size, x, prompt.field.center_y(), text(), &shown);
-    let caret_x = x + p.fonts.measure(Weight::Regular, size, &shown);
-    let caret_h = p.fonts.line_height(Weight::Regular, size);
-    p.shape(Area::new(caret_x, prompt.field.center_y() - caret_h / 2.0, CARET_WIDTH, caret_h), 0.0, text());
-    paint_button(p, model, Hit::PromptCancel, prompt.cancel, "Cancel", false);
-    paint_button(p, model, Hit::PromptConnect, prompt.connect, "Connect", true);
+    let eye = if prompt.show_password { "view-conceal-symbolic" } else { "view-reveal-symbolic" };
+    p.shape(layout.reveal, PILL_RADIUS, shade(model, Hit::PromptReveal, Color::TRANSPARENT, control_hover()));
+    p.icon(eye, layout.reveal.center_x(), layout.reveal.center_y(), with_alpha(text(), DETAIL_OPACITY));
+    paint_button(p, model, Hit::PromptCancel, layout.cancel, "Cancel", false);
+    paint_button(p, model, Hit::PromptConnect, layout.connect, "Connect", !waiting);
 }
 
 fn paint_item(p: &mut Painter, model: &Model, row: &Row, placed: &RowLayout) {

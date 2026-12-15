@@ -2,7 +2,7 @@
 //! gnome-control-center panels and nm-connection-editor / blueman for everyday use).
 //! Exits when the window closes.
 //!
-//! Usage: `lowram-settings [wifi|bluetooth|power|autostart | --dump <page> <file.png> [--prompt] [--expand]]`
+//! Usage: `lowram-settings [wifi|bluetooth|power|autostart | --dump <page> <file.png> [--prompt|--prompt-shown] [--expand]]`
 
 mod app;
 mod autostart;
@@ -32,9 +32,9 @@ fn run(args: &[String]) -> Result<(), String> {
     let arg = |index: usize| args.get(index).map(String::as_str);
     match arg(0) {
         Some("--dump") => {
-            let with_prompt = args.iter().any(|a| a == "--prompt");
-            let expand = args.iter().any(|a| a == "--expand");
-            render::dump_png(parse_page(arg(1))?, with_prompt, expand, arg(2).unwrap_or("settings.png"))
+            let has = |flag: &str| args.iter().any(|a| a == flag);
+            let prompt = (has("--prompt") || has("--prompt-shown")).then(|| has("--prompt-shown"));
+            render::dump_png(parse_page(arg(1))?, prompt, has("--expand"), arg(2).unwrap_or("settings.png"))
         }
         page => app::run(parse_page(page)?),
     }
