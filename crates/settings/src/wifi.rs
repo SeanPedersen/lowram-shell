@@ -2,6 +2,7 @@
 //! Passwords go through stdin (`nmcli --ask`), never argv.
 
 use crate::cmd::{self, CONNECT_TIMEOUT, QUICK_TIMEOUT};
+use std::io::ErrorKind;
 use std::process::{Command, Stdio};
 use std::time::Duration;
 
@@ -47,6 +48,7 @@ pub struct Network {
     pub secured: bool,
     pub connected: bool,
     pub saved: bool,
+    pub profile_uuid: Option<String>,
     /// Raw nmcli security flags, e.g. `WPA1 WPA2`; empty for open networks.
     pub security: String,
     pub bssid: String,
@@ -63,8 +65,16 @@ pub struct Network {
 #[derive(Clone, Debug, PartialEq)]
 pub struct Profile {
     pub name: String,
+    pub uuid: String,
+    pub ssid: Option<String>,
     pub autoconnect: bool,
     pub active: bool,
+}
+
+impl Profile {
+    fn network_name(&self) -> &str {
+        self.ssid.as_deref().unwrap_or(&self.name)
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -74,15 +84,30 @@ pub struct WifiState {
 }
 
 impl Network {
+    pub fn profile_selector(&self) -> (&'static str, &str) {
+        self.profile_uuid.as_deref().map_or(("id", self.ssid.as_str()), |uuid| ("uuid", uuid))
+    }
+
     pub fn security_label(&self) -> &str {
         if self.secured {
             return &self.security;
         }
-        if self.security.contains("OWE") { "Enhanced Open (no password)" } else { "None (open)" }
+        match self.security.as_str() {
+            "OWE-TM" => "Enhanced Open or open (no password)",
+            "OWE" => "Enhanced Open (no password)",
+            _ => "None (open)",
+        }
     }
 
     /// Strongest protocol only, e.g. `WPA2 Enterprise`; the full flags go in the details.
     pub fn security_short(&self) -> String {
+        if !self.secured {
+            return match self.security.as_str() {
+                "OWE" => "Enhanced Open",
+                "OWE-TM" => "Enhanced Open / Open",
+                _ => "Open",
+            }.to_owned();
+        }
         let base = ["WPA3", "WPA2", "WPA", "WEP"].into_iter().find(|protocol| self.security.contains(protocol));
         match (base, self.security.contains("802.1X")) {
             (Some(base), true) => format!("{base} Enterprise"),
@@ -116,7 +141,7 @@ impl Network {
     }
 
     pub fn lock_icon(&self) -> &'static str {
-        if self.secured { "changes-prevent-symbolic" } else { "changes-allow-symbolic" }
+        if self.secured || self.security == "OWE" { "changes-prevent-symbolic" } else { "changes-allow-symbolic" }
     }
 
     pub fn signal_icon(&self) -> &'static str {
@@ -152,26 +177,30 @@ fn needs_password(security: &str) -> bool {
 }
 
 /// Input: `IN-USE:BSSID:SSID:CHAN:FREQ:RATE:SIGNAL:SECURITY` lines. Keeps the strongest
-/// entry per SSID, connected first, then by signal. The in-use entry is named after its
-/// active profile: Enhanced Open transition mode associates with a hidden twin SSID.
+/// entry per SSID, connected first, then by signal. Use the profile's SSID for the
+/// active AP because Enhanced Open transition mode can associate with a hidden twin.
 pub fn parse_networks(output: &str, saved: &[Profile]) -> Vec<Network> {
     let mut networks: Vec<Network> = Vec::new();
     let active = saved.iter().find(|profile| profile.active);
     for fields in output.lines().map(split_terse) {
         let [in_use, bssid, ssid, channel, frequency, rate, signal, security] = fields.as_slice() else { continue };
         let connected = in_use == "*";
-        let ssid = active.filter(|_| connected).map_or(ssid, |profile| &profile.name);
+        let profile = connected
+            .then(|| saved.iter().find(|profile| profile.active && profile.network_name() == ssid).or(active))
+            .flatten()
+            .or_else(|| saved.iter().find(|profile| profile.network_name() == ssid));
+        let ssid = profile.filter(|_| connected).map_or(ssid.as_str(), Profile::network_name);
         if ssid.is_empty() {
             continue;
         }
         let security = security.trim();
-        let profile = saved.iter().find(|profile| profile.name == *ssid);
         let candidate = Network {
-            ssid: ssid.clone(),
+            ssid: ssid.to_owned(),
             signal: signal.parse().unwrap_or(0),
             secured: needs_password(security),
             connected,
             saved: profile.is_some(),
+            profile_uuid: profile.map(|profile| profile.uuid.clone()),
             security: security.to_owned(),
             bssid: bssid.clone(),
             channel: channel.clone(),
@@ -192,18 +221,43 @@ pub fn parse_networks(output: &str, saved: &[Profile]) -> Vec<Network> {
     networks
 }
 
-/// Input: `NAME:TYPE:AUTOCONNECT:ACTIVE` lines; returns the Wi-Fi profiles.
+/// Input: `NAME:UUID:TYPE:AUTOCONNECT:ACTIVE` lines; returns the Wi-Fi profiles.
 pub fn parse_saved(output: &str) -> Vec<Profile> {
     output
         .lines()
         .map(split_terse)
         .filter_map(|fields| match fields.as_slice() {
-            [name, kind, autoconnect, active] if kind == WIFI_CONNECTION_TYPE => {
-                Some(Profile { name: name.clone(), autoconnect: autoconnect == "yes", active: active == "yes" })
+            [name, uuid, kind, autoconnect, active] if kind == WIFI_CONNECTION_TYPE && !uuid.is_empty() => {
+                Some(Profile { name: name.clone(), uuid: uuid.clone(), ssid: None, autoconnect: autoconnect == "yes", active: active == "yes" })
             }
             _ => None,
         })
         .collect()
+}
+
+fn read_profiles() -> Vec<Profile> {
+    let mut profiles = parse_saved(&cmd::read(NMCLI, &["-t", "-f", "NAME,UUID,TYPE,AUTOCONNECT,ACTIVE", "connection", "show"]));
+    if profiles.is_empty() {
+        return profiles;
+    }
+    let mut args = vec!["-t", "-f", "connection.uuid,802-11-wireless.ssid", "connection", "show"];
+    for profile in profiles.iter() {
+        args.extend(["uuid", &profile.uuid]);
+    }
+    let output = cmd::read(NMCLI, &args);
+    apply_profile_ssids(&mut profiles, &output);
+    profiles
+}
+
+fn apply_profile_ssids(profiles: &mut [Profile], output: &str) {
+    for block in output.split("\n\n") {
+        let mut fields = block.lines().filter_map(|line| line.split_once(':'));
+        let Some(("connection.uuid", uuid)) = fields.next() else { continue };
+        let Some(("802-11-wireless.ssid", ssid)) = fields.next() else { continue };
+        if let Some(profile) = profiles.iter_mut().find(|profile| profile.uuid == uuid) {
+            profile.ssid = Some(profile_ssid(ssid));
+        }
+    }
 }
 
 /// Input: `IP4.ADDRESS[1]:..`, `IP4.GATEWAY:..`, `IP4.DNS[n]:..` lines of an active connection.
@@ -227,16 +281,61 @@ pub fn read_state() -> WifiState {
     if !enabled {
         return WifiState { enabled, networks: Vec::new() };
     }
-    let saved = parse_saved(&cmd::read(NMCLI, &["-t", "-f", "NAME,TYPE,AUTOCONNECT,ACTIVE", "connection", "show"]));
+    let saved = read_profiles();
     let fields = "IN-USE,BSSID,SSID,CHAN,FREQ,RATE,SIGNAL,SECURITY";
     let listing = cmd::read(NMCLI, &["-t", "-f", fields, "device", "wifi", "list", "--rescan", "no"]);
     let mut networks = parse_networks(&listing, &saved);
     if let Some(active) = networks.iter_mut().find(|network| network.connected) {
-        let output = cmd::read(NMCLI, &["-t", "-f", "IP4.ADDRESS,IP4.GATEWAY,IP4.DNS", "connection", "show", "id", &active.ssid]);
+        let (key, profile) = active.profile_selector();
+        let output = cmd::read(NMCLI, &["-t", "-f", "IP4.ADDRESS,IP4.GATEWAY,IP4.DNS", "connection", "show", key, profile]);
+        if active.security == "OWE-TM" {
+            let security = cmd::run(NMCLI, &["-g", "802-11-wireless-security.key-mgmt", "connection", "show", key, profile], None, QUICK_TIMEOUT);
+            if security.success {
+                match security.text.trim() {
+                    "owe" => active.security = "OWE".to_owned(),
+                    "" | "--" => active.security = OPEN_SECURITY_MARKER.to_owned(),
+                    _ => {}
+                }
+            }
+        }
         active.link = parse_link(&output);
         active.needs_sign_in = is_blocked(&cmd::read(NMCLI, &["networking", "connectivity"]));
     }
     WifiState { enabled, networks }
+}
+
+/// Open the full NetworkManager profile editor on demand, with nmtui as a fallback.
+pub fn edit_profile(uuid: &str) -> Result<(), String> {
+    let flag = format!("--edit={uuid}");
+    match run_editor("nm-connection-editor", &[&flag]) {
+        Err(error) if error.kind() == ErrorKind::NotFound => {}
+        result => return result.map_err(|error| error.to_string()),
+    }
+
+    for (terminal, args) in [
+        ("xdg-terminal-exec", &["nmtui-edit", uuid][..]),
+        ("foot", &["-e", "nmtui-edit", uuid][..]),
+        ("alacritty", &["-e", "nmtui-edit", uuid][..]),
+    ] {
+        match run_editor(terminal, args) {
+            Err(error) if error.kind() == ErrorKind::NotFound => continue,
+            result => return result.map_err(|error| error.to_string()),
+        }
+    }
+    Err("Wi-Fi profile editing requires nm-connection-editor or a terminal for nmtui-edit".to_owned())
+}
+
+fn run_editor(program: &str, args: &[&str]) -> std::io::Result<()> {
+    let status = Command::new(program)
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()?;
+    if status.success() {
+        return Ok(());
+    }
+    Err(std::io::Error::other(format!("{program} exited with {status}")))
 }
 
 /// NetworkManager connectivity states of a link without working internet.
@@ -265,12 +364,12 @@ pub fn sign_in_if_blocked() -> Result<(), String> {
     open_sign_in_page()
 }
 
-pub fn rescan() {
-    cmd::run(NMCLI, &["device", "wifi", "rescan"], None, QUICK_TIMEOUT);
+pub fn rescan() -> Result<(), String> {
+    outcome(cmd::run(NMCLI, &["device", "wifi", "rescan"], None, QUICK_TIMEOUT))
 }
 
-pub fn set_enabled(enabled: bool) {
-    cmd::run(NMCLI, &["radio", "wifi", if enabled { "on" } else { "off" }], None, QUICK_TIMEOUT);
+pub fn set_enabled(enabled: bool) -> Result<(), String> {
+    outcome(cmd::run(NMCLI, &["radio", "wifi", if enabled { "on" } else { "off" }], None, QUICK_TIMEOUT))
 }
 
 fn first_line(text: &str) -> String {
@@ -278,7 +377,11 @@ fn first_line(text: &str) -> String {
 }
 
 fn outcome(output: cmd::Output) -> Result<(), String> {
-    if output.success { Ok(()) } else { Err(first_line(&output.text)) }
+    if output.success {
+        return Ok(());
+    }
+    let details = output.text.trim();
+    Err(if details.is_empty() { "Failed" } else { details }.to_owned())
 }
 
 /// Why joining a network failed. `WrongPassword` lets the UI ask for the password again.
@@ -286,6 +389,17 @@ fn outcome(output: cmd::Output) -> Result<(), String> {
 pub enum ConnectError {
     WrongPassword,
     Failed(String),
+}
+
+pub struct ConnectFailure {
+    pub reason: ConnectError,
+    pub details: String,
+}
+
+#[derive(Default)]
+pub struct Connection {
+    pub open_fallback: bool,
+    pub details: String,
 }
 
 impl ConnectError {
@@ -298,31 +412,107 @@ impl ConnectError {
 }
 
 /// Saved networks reuse their profile; others are created, with `password` if given.
-pub fn connect(network: &Network, password: Option<&str>) -> Result<(), ConnectError> {
-    match password {
+pub fn connect(network: &Network, password: Option<&str>) -> Result<Connection, ConnectFailure> {
+    let result = match password {
         Some(password) => join_with_password(&network.ssid, password),
-        None if network.saved => activate_saved(&network.ssid),
+        None if network.saved => {
+            let (key, profile) = network.profile_selector();
+            activate_saved(key, profile)
+        }
+        None if network.security == "OWE-TM" => return join_transition_network(network),
+        None if !network.secured => {
+            return join_new_profile(network, network.security == "OWE")
+                .map(|details| Connection { details, ..Connection::default() });
+        }
         None => join(&network.ssid, None),
-    }
+    };
+    result.map(|()| Connection::default())
 }
 
 /// A saved profile whose stored key is rejected fails fast ("secrets were required"): no
 /// agent is registered, so nothing can prompt or answer with stale input.
-fn activate_saved(ssid: &str) -> Result<(), ConnectError> {
+fn activate_saved(key: &str, profile: &str) -> Result<(), ConnectFailure> {
     let wait = NMCLI_WAIT.as_secs().to_string();
-    let result = connect_outcome(nmcli_untranslated(&["--wait", &wait, "connection", "up", "id", ssid], None));
+    let result = connect_outcome(nmcli_untranslated(&["--wait", &wait, "connection", "up", key, profile], None), None);
     if result.is_err() {
         // `--wait` expiring leaves NetworkManager retrying in the background.
-        nmcli_untranslated(&["connection", "down", "id", ssid], None);
+        nmcli_untranslated(&["connection", "down", key, profile], None);
     }
     result
+}
+
+/// OWE transition mode also advertises an unencrypted leg. If Enhanced Open fails,
+/// try that leg with an explicitly open profile. Saved profiles keep their security settings.
+fn join_transition_network(network: &Network) -> Result<Connection, ConnectFailure> {
+    match join_new_profile(network, true) {
+        Ok(details) => Ok(Connection { details, ..Connection::default() }),
+        Err(encrypted) => {
+            let details = format!("Enhanced Open failed:\n{}", encrypted.details);
+            match join_new_profile(network, false) {
+                Ok(warning) => Ok(Connection { open_fallback: true, details: append_details(details, &warning) }),
+                Err(mut open) => {
+                    open.details = append_details(details, &format!("Open Wi-Fi failed:\n{}", open.details));
+                    Err(open)
+                }
+            }
+        }
+    }
+}
+
+fn join_new_profile(network: &Network, owe: bool) -> Result<String, ConnectFailure> {
+    // Choose the UUID before adding the profile so cleanup only touches this attempt.
+    let uuid = std::fs::read_to_string("/proc/sys/kernel/random/uuid").map_err(|error| {
+        let details = format!("Cannot generate a Wi-Fi profile UUID: {error}");
+        ConnectFailure { reason: ConnectError::Failed(details.clone()), details }
+    })?;
+    let uuid = uuid.trim();
+    let mut add = vec![
+        "connection", "add", "type", "wifi", "ifname", "*", "con-name", &network.ssid,
+        "ssid", &network.ssid, "connection.uuid", uuid, "autoconnect", "no",
+    ];
+    if owe {
+        add.extend(["wifi-sec.key-mgmt", "owe"]);
+    }
+    if let Err(mut failure) = connect_outcome(nmcli_quick(&add), None) {
+        // A timeout can race with the profile being added by NetworkManager.
+        clean_up_profile(uuid, &mut failure);
+        return Err(failure);
+    }
+
+    let wait = NMCLI_WAIT.as_secs().to_string();
+    let mut up = vec!["--wait", &wait, "connection", "up", "uuid", uuid];
+    if !network.bssid.is_empty() {
+        up.extend(["ap", &network.bssid]);
+    }
+    if let Err(mut failure) = connect_outcome(nmcli_untranslated(&up, None), None) {
+        clean_up_profile(uuid, &mut failure);
+        return Err(failure);
+    }
+    let output = nmcli_quick(&["connection", "modify", "uuid", uuid, "autoconnect", "yes"]);
+    Ok(if output.success { String::new() } else { format!("Could not enable auto-join:\n{}", output.text) })
+}
+
+fn clean_up_profile(uuid: &str, failure: &mut ConnectFailure) {
+    let deleted = nmcli_quick(&["connection", "delete", "uuid", uuid]);
+    if !deleted.success && !deleted.text.contains("unknown connection") {
+        failure.details.push_str("\nCould not clean up the temporary profile:\n");
+        failure.details.push_str(deleted.text.trim());
+    }
+}
+
+fn append_details(mut details: String, more: &str) -> String {
+    if !more.is_empty() {
+        details.push_str("\n\n");
+        details.push_str(more);
+    }
+    details
 }
 
 /// Joins with a freshly typed password, starting from a clean slate: nmcli's secret agent
 /// pre-fills its prompt with a profile's stored key, so the typed password would be appended
 /// to an old wrong one. A failed attempt leaves no profile behind (NetworkManager would keep
 /// retrying the wrong key, and the row would turn into a dead-end "Saved").
-fn join_with_password(ssid: &str, password: &str) -> Result<(), ConnectError> {
+fn join_with_password(ssid: &str, password: &str) -> Result<(), ConnectFailure> {
     delete_profiles(ssid);
     let result = join(ssid, Some(password));
     if result.is_err() {
@@ -332,41 +522,21 @@ fn join_with_password(ssid: &str, password: &str) -> Result<(), ConnectError> {
 }
 
 /// `nmcli device wifi connect` detects the security type; the password goes via stdin.
-fn join(ssid: &str, password: Option<&str>) -> Result<(), ConnectError> {
+fn join(ssid: &str, password: Option<&str>) -> Result<(), ConnectFailure> {
     let wait = NMCLI_WAIT.as_secs().to_string();
     let mut args = vec!["--wait", &wait, "device", "wifi", "connect", ssid];
     if password.is_some() {
         // Only with --ask does nmcli read the key from stdin (it never touches argv).
         args.insert(0, "--ask");
     }
-    connect_outcome(nmcli_untranslated(&args, password))
+    connect_outcome(nmcli_untranslated(&args, password), password)
 }
 
 /// Every Wi-Fi profile for `ssid`, whatever its name ("Cafe", "Cafe 1", ...).
 fn delete_profiles(ssid: &str) {
-    for uuid in profile_uuids(ssid) {
-        nmcli_untranslated(&["connection", "delete", "uuid", &uuid], None);
+    for profile in read_profiles().into_iter().filter(|profile| profile.ssid.as_deref() == Some(ssid)) {
+        nmcli_untranslated(&["connection", "delete", "uuid", &profile.uuid], None);
     }
-}
-
-fn profile_uuids(ssid: &str) -> Vec<String> {
-    let listing = cmd::read(NMCLI, &["-t", "-f", "UUID,TYPE", "connection", "show"]);
-    wifi_profile_uuids(&listing)
-        .into_iter()
-        .filter(|uuid| profile_ssid(&cmd::read(NMCLI, &["-g", "802-11-wireless.ssid", "connection", "show", "uuid", uuid])) == ssid)
-        .collect()
-}
-
-/// Input: `UUID:TYPE` lines.
-fn wifi_profile_uuids(listing: &str) -> Vec<String> {
-    listing
-        .lines()
-        .map(split_terse)
-        .filter_map(|fields| match fields.as_slice() {
-            [uuid, kind] if kind == WIFI_CONNECTION_TYPE && !uuid.is_empty() => Some(uuid.clone()),
-            _ => None,
-        })
-        .collect()
 }
 
 /// `-g` output escapes colons like terse mode; only the line break is nmcli's own.
@@ -379,14 +549,22 @@ fn nmcli_untranslated(args: &[&str], stdin_text: Option<&str>) -> cmd::Output {
     cmd::run_with_env(NMCLI, args, &[UNTRANSLATED], stdin_text, CONNECT_TIMEOUT)
 }
 
-fn connect_outcome(output: cmd::Output) -> Result<(), ConnectError> {
+fn nmcli_quick(args: &[&str]) -> cmd::Output {
+    cmd::run_with_env(NMCLI, args, &[UNTRANSLATED], None, QUICK_TIMEOUT)
+}
+
+fn connect_outcome(output: cmd::Output, password: Option<&str>) -> Result<(), ConnectFailure> {
     if output.success {
         return Ok(());
     }
     if output.text.trim().is_empty() {
-        return Err(ConnectError::Failed("timed out".to_owned()));
+        return Err(ConnectFailure { reason: ConnectError::Failed("No response from NetworkManager".to_owned()), details: String::new() });
     }
-    Err(classify_failure(&output.text))
+    let details = match password.filter(|password| !password.is_empty()) {
+        Some(password) => output.text.replace(password, "[redacted]"),
+        None => output.text,
+    };
+    Err(ConnectFailure { reason: classify_failure(&details), details })
 }
 
 /// Input: nmcli's untranslated stdout + stderr, which may start with its "Password:" prompt.
@@ -422,21 +600,24 @@ pub fn password_problem(security: &str, password: &str) -> Option<&'static str> 
 }
 
 /// Stored pre-shared key of a saved profile, read on demand only (never during polling).
-pub fn read_password(ssid: &str) -> Result<String, String> {
-    let output = cmd::run(NMCLI, &["-s", "-g", "802-11-wireless-security.psk", "connection", "show", "id", ssid], None, QUICK_TIMEOUT);
+pub fn read_password(network: &Network) -> Result<String, String> {
+    let (key, profile) = network.profile_selector();
+    let output = cmd::run(NMCLI, &["-s", "-g", "802-11-wireless-security.psk", "connection", "show", key, profile], None, QUICK_TIMEOUT);
     let password = output.text.trim();
     if output.success && !password.is_empty() {
         return Ok(password.to_owned());
     }
-    Err(format!("No stored password for {ssid}"))
+    Err(format!("No stored password for {}", network.ssid))
 }
 
-pub fn disconnect(ssid: &str) -> Result<(), String> {
-    outcome(cmd::run(NMCLI, &["connection", "down", "id", ssid], None, QUICK_TIMEOUT))
+pub fn disconnect(network: &Network) -> Result<(), String> {
+    let (key, profile) = network.profile_selector();
+    outcome(cmd::run(NMCLI, &["connection", "down", key, profile], None, QUICK_TIMEOUT))
 }
 
-pub fn forget(ssid: &str) -> Result<(), String> {
-    outcome(cmd::run(NMCLI, &["connection", "delete", "id", ssid], None, QUICK_TIMEOUT))
+pub fn forget(network: &Network) -> Result<(), String> {
+    let (key, profile) = network.profile_selector();
+    outcome(cmd::run(NMCLI, &["connection", "delete", key, profile], None, QUICK_TIMEOUT))
 }
 
 #[cfg(test)]
@@ -449,7 +630,7 @@ mod tests {
     }
 
     fn profile(name: &str) -> Profile {
-        Profile { name: name.to_owned(), autoconnect: true, active: false }
+        Profile { name: name.to_owned(), uuid: format!("{name}-uuid"), ssid: None, autoconnect: true, active: false }
     }
 
     #[test]
@@ -488,9 +669,14 @@ mod tests {
     }
 
     #[test]
-    fn lists_only_wifi_profile_uuids() {
-        let listing = "u1:802-11-wireless\nu2:loopback\nu3:802-11-wireless\n:802-11-wireless\n";
-        assert_eq!(wifi_profile_uuids(listing), ["u1", "u3"]);
+    fn connection_failure_preserves_diagnostics_and_redacts_typed_password() {
+        let output = cmd::Output {
+            success: false,
+            text: "Error: Connection activation failed: Secrets were required\nInput: example-password".to_owned(),
+        };
+        let failure = connect_outcome(output, Some("example-password")).unwrap_err();
+        assert_eq!(failure.reason, ConnectError::WrongPassword);
+        assert_eq!(failure.details, "Error: Connection activation failed: Secrets were required\nInput: [redacted]");
     }
 
     #[test]
@@ -534,8 +720,20 @@ mod tests {
 
     #[test]
     fn picks_wifi_profiles_only() {
-        let saved = parse_saved("Home:802-11-wireless:yes:no\nvpn:tun:yes:yes\nCafe:802-11-wireless:no:no\n");
-        assert_eq!(saved, [profile("Home"), Profile { name: "Cafe".to_owned(), autoconnect: false, active: false }]);
+        let saved = parse_saved("Home:Home-uuid:802-11-wireless:yes:no\nvpn:vpn-uuid:tun:yes:yes\nCafe:Cafe-uuid:802-11-wireless:no:no\n");
+        assert_eq!(saved, [profile("Home"), Profile { autoconnect: false, ..profile("Cafe") }]);
+    }
+
+    #[test]
+    fn matches_a_renamed_profile_to_its_broadcast_ssid() {
+        let mut saved = [profile("Guest profile"), profile("Office profile")];
+        apply_profile_ssids(&mut saved, concat!(
+            "connection.uuid:Guest profile-uuid\n802-11-wireless.ssid:Guest\\:Wi-Fi\n\n",
+            "connection.uuid:Office profile-uuid\n802-11-wireless.ssid:Office Wi-Fi\n",
+        ));
+        let listing = r" :aa\:01:Guest\:Wi-Fi:6:2437 MHz:130 Mbit/s:30:WPA2";
+        let networks = parse_networks(listing, &saved);
+        assert_eq!(networks[0].profile_selector(), ("uuid", "Guest profile-uuid"));
     }
 
     #[test]

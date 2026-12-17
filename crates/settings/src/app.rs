@@ -9,7 +9,7 @@ use crate::power::{self, PowerState};
 use crate::render;
 use crate::theme::{DEFAULT_HEIGHT, DEFAULT_WIDTH, MIN_HEIGHT, MIN_WIDTH, ROW_HEIGHT};
 use crate::ui::{self, Layout, Painter};
-use crate::wifi::{self, ConnectError, WifiState};
+use crate::wifi::{self, ConnectError, ConnectFailure, WifiState};
 use gfx::{Fonts, Icons, Pixmap};
 use smithay_client_toolkit::{
     compositor::{CompositorHandler, CompositorState},
@@ -72,10 +72,10 @@ enum Msg {
     Power(PowerState),
     Autostart(AutostartState),
     Finished { result: Result<String, String>, refresh: Page },
-    ScanFinished(Page),
+    ScanFinished { page: Page, result: Result<(), String> },
     Password { ssid: String, result: Result<String, String> },
-    /// Ok carries the status text (it may mention a sign-in page that could not open).
-    WifiConnected { ssid: String, result: Result<String, ConnectError> },
+    /// Ok carries the status text and diagnostic output from any recovered failure.
+    WifiConnected { ssid: String, result: Result<(String, String), ConnectFailure> },
 }
 
 struct Surface {
@@ -89,7 +89,7 @@ struct Surface {
 /// Text offered on the clipboard; the compositor pulls it through `send_request` while the source lives.
 struct Clipboard {
     /// Held only to keep the selection alive; dropping it destroys the source.
-    _source: CopyPasteSource,
+    source: CopyPasteSource,
     text: String,
 }
 
@@ -194,37 +194,43 @@ pub fn run(page: Page) -> Result<(), String> {
 
 /// Copies the pixmap into a fresh shm buffer and commits it. `Abgr8888` has the same byte order
 /// as the pixmap (plain memcpy); compositors without it get a red/blue swizzle into `Argb8888`.
-fn present(surface: &mut Surface, scale: i32, native_rgba: bool, qh: &QueueHandle<App>) {
+fn present(surface: &mut Surface, scale: i32, native_rgba: bool, qh: &QueueHandle<App>) -> bool {
     let (width, height) = (surface.pixmap.width() as i32, surface.pixmap.height() as i32);
     let format = if native_rgba { wl_shm::Format::Abgr8888 } else { wl_shm::Format::Argb8888 };
     let Ok((buffer, canvas)) = surface.pool.create_buffer(width, height, width * 4, format) else {
-        return;
+        return false;
     };
+    // SlotPool rounds each slot up to 64 bytes. Only the image bytes belong to this frame.
+    let pixels = surface.pixmap.data();
+    let canvas = &mut canvas[..pixels.len()];
     if native_rgba {
-        canvas.copy_from_slice(surface.pixmap.data());
+        canvas.copy_from_slice(pixels);
     } else {
-        for (dst, src) in canvas.chunks_exact_mut(4).zip(surface.pixmap.data().chunks_exact(4)) {
+        for (dst, src) in canvas.chunks_exact_mut(4).zip(pixels.chunks_exact(4)) {
             dst.copy_from_slice(&[src[2], src[1], src[0], src[3]]);
         }
     }
     let wl_surface = surface.window.wl_surface();
+    if buffer.attach_to(wl_surface).is_err() {
+        return false;
+    }
     wl_surface.set_buffer_scale(scale);
     wl_surface.damage_buffer(0, 0, width, height);
-    let _ = buffer.attach_to(wl_surface);
     wl_surface.frame(qh, wl_surface.clone());
     surface.window.commit();
+    true
 }
 
 /// Layout with the scroll offset clamped to the content (content may have shrunk).
 fn current_layout(model: &mut Model, size: (u32, u32), fonts: &Fonts) -> (Vec<crate::model::Row>, Layout) {
-    let rows = model.rows();
+    let rows = if model.logs_open { Vec::new() } else { model.rows() };
     let size = (size.0 as f32, size.1 as f32);
     let layout = ui::layout(model, &rows, size, fonts);
-    let slot = model.page.index();
-    if model.scroll[slot] <= layout.max_scroll {
+    let scroll = model.scroll_offset();
+    if *scroll <= layout.max_scroll {
         return (rows, layout);
     }
-    model.scroll[slot] = layout.max_scroll;
+    *scroll = layout.max_scroll;
     let layout = ui::layout(model, &rows, size, fonts);
     (rows, layout)
 }
@@ -248,13 +254,12 @@ impl App {
         if !self.surface.configured {
             return;
         }
-        self.frame_pending = true;
         self.redraw_queued = false;
         let (rows, layout) = self.layout();
         let mut painter = Painter { pixmap: &mut self.surface.pixmap, fonts: &self.fonts, icons: &mut self.icons, scale: self.scale as f32 };
         ui::paint(&mut painter, &self.model, &rows, &layout);
         let native_rgba = self.shm.formats().contains(&wl_shm::Format::Abgr8888);
-        present(&mut self.surface, self.scale, native_rgba, &self.qh);
+        self.frame_pending = present(&mut self.surface, self.scale, native_rgba, &self.qh);
     }
 
     fn resize(&mut self, size: (u32, u32)) {
@@ -318,17 +323,17 @@ impl App {
     /// Radio pages scan for networks / devices; other pages just re-read their state.
     fn start_scan(&mut self) {
         let page = self.model.page;
-        if !page.has_radio() || self.model.scanning[page.index()] || !self.model.radio_enabled() && self.model.page_loaded() {
+        if !page.has_radio() || self.model.scanning[page.index()] || !self.model.radio_enabled() {
             return;
         }
         self.model.scanning[page.index()] = true;
         self.spawn(move || {
-            match page {
+            let result = match page {
                 Page::Wifi => wifi::rescan(),
                 Page::Bluetooth => bluetooth::scan(),
-                Page::Power | Page::Autostart => {}
-            }
-            Msg::ScanFinished(page)
+                Page::Power | Page::Autostart => Ok(()),
+            };
+            Msg::ScanFinished { page, result }
         });
     }
 
@@ -338,11 +343,25 @@ impl App {
         }
         match message {
             Msg::Wifi(state) if self.model.wifi.as_ref() != Some(&state) => {
+                let first_read = self.model.wifi.is_none();
+                let row_order_changed = self.model.wifi.as_ref().is_some_and(|wifi| {
+                    !wifi.networks.iter().map(|n| (&n.ssid, &n.profile_uuid)).eq(state.networks.iter().map(|n| (&n.ssid, &n.profile_uuid)))
+                });
+                if self.model.page == Page::Wifi && row_order_changed {
+                    self.model.pressed = None;
+                }
                 self.model.set_wifi(state);
+                if first_read && self.model.page == Page::Wifi {
+                    self.start_scan();
+                }
                 self.draw();
             }
             Msg::Bluetooth(state) if self.model.bluetooth.as_ref() != Some(&state) => {
+                let first_read = self.model.bluetooth.is_none();
                 self.model.bluetooth = Some(state);
+                if first_read && self.model.page == Page::Bluetooth {
+                    self.start_scan();
+                }
                 self.draw();
             }
             Msg::Power(state) if self.model.power.as_ref() != Some(&state) => {
@@ -354,8 +373,11 @@ impl App {
                 self.draw();
             }
             Msg::Finished { result, refresh } => self.on_finished(result, refresh),
-            Msg::ScanFinished(page) => {
+            Msg::ScanFinished { page, result } => {
                 self.model.scanning[page.index()] = false;
+                if let Err(error) = result {
+                    self.model.set_status(format!("{} scan failed: {error}", page.title()), true);
+                }
                 self.refresh();
                 self.draw();
             }
@@ -383,15 +405,15 @@ impl App {
         self.draw();
     }
 
-    fn on_wifi_connected(&mut self, ssid: &str, result: Result<String, ConnectError>) {
+    fn on_wifi_connected(&mut self, ssid: &str, result: Result<(String, String), ConnectFailure>) {
         match result {
-            Ok(text) => {
+            Ok((text, details)) => {
                 self.model.wifi_connected(ssid);
-                self.model.set_status(text, false);
+                self.model.set_status_with_details(text, false, &details);
             }
             Err(error) => {
-                self.model.wifi_failed(ssid, error == ConnectError::WrongPassword);
-                self.model.set_status(error.message(ssid), true);
+                self.model.wifi_failed(ssid, error.reason == ConnectError::WrongPassword);
+                self.model.set_status_with_details(error.reason.message(ssid), true, &error.details);
             }
         }
         if self.model.page == Page::Wifi {
@@ -408,10 +430,19 @@ impl App {
                 self.finish_later(Page::Wifi, "Opened the sign-in page".to_owned(), wifi::open_sign_in_page);
             }
             Command::WifiDisconnect(ssid) => {
-                self.finish_later(Page::Wifi, format!("Disconnected from {ssid}"), move || wifi::disconnect(&ssid));
+                if let Some(network) = self.wifi_network(&ssid).cloned() {
+                    self.finish_later(Page::Wifi, format!("Disconnected from {ssid}"), move || wifi::disconnect(&network));
+                }
             }
             Command::WifiForget(ssid) => {
-                self.finish_later(Page::Wifi, format!("Forgot {ssid}"), move || wifi::forget(&ssid));
+                if let Some(network) = self.wifi_network(&ssid).cloned() {
+                    self.finish_later(Page::Wifi, format!("Forgot {ssid}"), move || wifi::forget(&network));
+                }
+            }
+            Command::WifiEdit { uuid, name } => {
+                self.finish_later(Page::Wifi, format!("Closed settings for {name}"), move || {
+                    wifi::edit_profile(&uuid).map_err(|error| format!("Cannot edit {name}: {error}"))
+                });
             }
             Command::BluetoothConnect(address) => {
                 let name = self.device_name(&address);
@@ -473,20 +504,29 @@ impl App {
 
     /// Caller has set `model.wifi_connecting`; the result always clears it.
     fn connect_wifi(&mut self, ssid: &str, password: Option<String>) {
-        let network = self.model.wifi.as_ref().and_then(|wifi| wifi.networks.iter().find(|n| n.ssid == ssid)).cloned();
-        let Some(network) = network else {
+        let Some(network) = self.wifi_network(ssid).cloned() else {
             self.model.wifi_failed(ssid, false);
             return self.model.set_status(format!("{ssid} is out of range"), true);
         };
         self.model.set_status(format!("Connecting to {ssid}…"), false);
         let ssid = ssid.to_owned();
         self.spawn(move || {
-            let result = wifi::connect(&network, password.as_deref()).map(|()| match wifi::sign_in_if_blocked() {
-                Ok(()) => format!("Connected to {ssid}"),
-                Err(error) => format!("Connected to {ssid}, but the sign-in page did not open: {error}"),
+            let result = wifi::connect(&network, password.as_deref()).map(|connection| {
+                let mut status = format!("Connected to {ssid}");
+                if connection.open_fallback {
+                    status.push_str(" without Wi-Fi encryption");
+                }
+                if let Err(error) = wifi::sign_in_if_blocked() {
+                    status.push_str(&format!(". Sign-in page did not open: {error}"));
+                }
+                (status, connection.details)
             });
             Msg::WifiConnected { ssid, result }
         });
+    }
+
+    fn wifi_network(&self, ssid: &str) -> Option<&wifi::Network> {
+        self.model.wifi.as_ref()?.networks.iter().find(|network| network.ssid == ssid)
     }
 
     fn submit_prompt(&mut self) {
@@ -502,10 +542,8 @@ impl App {
         match self.model.page {
             Page::Wifi => {
                 self.model.wifi = Some(WifiState { enabled: enable, networks: Vec::new() });
-                self.spawn(move || {
-                    wifi::set_enabled(enable);
-                    Msg::ScanFinished(Page::Wifi)
-                });
+                let success = format!("Wi-Fi {}", if enable { "on" } else { "off" });
+                self.finish_later(Page::Wifi, success, move || wifi::set_enabled(enable));
             }
             Page::Bluetooth => {
                 self.model.bluetooth = Some(BluetoothState { powered: enable, devices: Vec::new() });
@@ -524,7 +562,18 @@ impl App {
                 self.model.switch_page(page);
                 self.on_page_opened();
             }
-            Hit::Page(_) | Hit::PromptField => {}
+            Hit::Page(_) => self.model.logs_open = false,
+            Hit::PromptField => {}
+            Hit::ToggleLogs => {
+                self.model.logs_open = !self.model.logs_open;
+                self.model.log_scroll = 0.0;
+            }
+            Hit::CopyLogs => {
+                let log = self.model.logs.iter().map(String::as_str).collect::<Vec<_>>().join("\n\n");
+                if self.copy_text(log) {
+                    self.model.logs_copied = true;
+                }
+            }
             Hit::PromptReveal => {
                 if let Some(prompt) = self.model.prompt.as_mut() {
                     prompt.show_password = !prompt.show_password;
@@ -556,8 +605,8 @@ impl App {
                 let Some(ssid) = key else { return };
                 if self.model.revealed_for(&ssid).is_some() {
                     self.model.revealed = None;
-                } else {
-                    self.spawn(move || Msg::Password { result: wifi::read_password(&ssid), ssid });
+                } else if let Some(network) = self.wifi_network(&ssid).cloned() {
+                    self.spawn(move || Msg::Password { result: wifi::read_password(&network), ssid });
                 }
             }
             Hit::Copy(index) => self.copy_password(index),
@@ -602,28 +651,51 @@ impl App {
     fn copy_password(&mut self, index: usize) {
         let key = self.model.rows().get(index).map(|row| row.key.clone());
         let text = key.and_then(|key| self.model.revealed_for(&key).map(str::to_owned));
-        let (Some(text), Some(manager), Some(device)) = (text, &self.data_device_manager, &self.data_device) else {
-            return self.model.set_status("Clipboard unavailable", true);
+        if let Some(text) = text {
+            if self.copy_text(text) {
+                self.model.set_status("Password copied to clipboard", false);
+            }
+        }
+    }
+
+    fn copy_text(&mut self, text: String) -> bool {
+        let (Some(manager), Some(device)) = (&self.data_device_manager, &self.data_device) else {
+            self.model.set_status("Clipboard unavailable", true);
+            return false;
         };
         let source = manager.create_copy_paste_source(&self.qh, CLIPBOARD_MIME_TYPES);
         source.set_selection(device, self.last_serial);
-        self.clipboard = Some(Clipboard { _source: source, text });
-        self.model.set_status("Password copied to clipboard", false);
+        self.clipboard = Some(Clipboard { source, text });
+        true
     }
 
     fn scroll(&mut self, pixels: f32) {
         self.last_scroll = Some(Instant::now());
         let (_, layout) = self.layout();
-        let slot = self.model.page.index();
-        let target = (self.model.scroll[slot] + pixels).clamp(0.0, layout.max_scroll);
-        if target == self.model.scroll[slot] {
+        let offset = self.model.scroll_offset();
+        let target = (*offset + pixels).clamp(0.0, layout.max_scroll);
+        if target == *offset {
             return;
         }
-        self.model.scroll[slot] = target;
+        *offset = target;
         self.draw();
     }
 
     fn on_key(&mut self, event: KeyEvent) {
+        if self.model.logs_open {
+            match event.keysym {
+                Keysym::Escape => {
+                    self.model.logs_open = false;
+                    self.draw();
+                }
+                Keysym::Up => self.scroll(-ui::LOG_LINE_HEIGHT),
+                Keysym::Down => self.scroll(ui::LOG_LINE_HEIGHT),
+                Keysym::Page_Up => self.scroll(-(self.surface.size.1 as f32) / 2.0),
+                Keysym::Page_Down => self.scroll(self.surface.size.1 as f32 / 2.0),
+                _ => {}
+            }
+            return;
+        }
         if self.model.prompt.is_none() {
             if event.keysym == Keysym::Escape {
                 self.exit = true;
@@ -655,7 +727,7 @@ impl CompositorHandler for App {
         self.scale = factor;
         self.icons.clear();
         self.resize(self.surface.size);
-        self.paint_frame();
+        self.draw();
     }
     fn transform_changed(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_surface::WlSurface, _: wl_output::Transform) {}
     fn frame(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_surface::WlSurface, _: u32) {
@@ -680,7 +752,7 @@ impl WindowHandler for App {
             self.resize(size);
         }
         self.surface.configured = true;
-        self.paint_frame();
+        self.draw();
     }
 }
 
@@ -807,14 +879,19 @@ impl DataOfferHandler for App {
 
 impl DataSourceHandler for App {
     fn accept_mime(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &WlDataSource, _: Option<String>) {}
-    fn send_request(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &WlDataSource, _: String, mut fd: WritePipe) {
-        if let Some(clipboard) = &self.clipboard {
-            let _ = fd.write_all(clipboard.text.as_bytes());
+    fn send_request(&mut self, _: &Connection, _: &QueueHandle<Self>, source: &WlDataSource, _: String, mut fd: WritePipe) {
+        if let Some(clipboard) = self.clipboard.as_ref().filter(|clipboard| clipboard.source.inner() == source) {
+            let text = clipboard.text.clone();
+            thread::spawn(move || {
+                let _ = fd.write_all(text.as_bytes());
+            });
         }
     }
     /// Another client took the clipboard: drop our copy of the secret.
-    fn cancelled(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &WlDataSource) {
-        self.clipboard = None;
+    fn cancelled(&mut self, _: &Connection, _: &QueueHandle<Self>, source: &WlDataSource) {
+        if self.clipboard.as_ref().is_some_and(|clipboard| clipboard.source.inner() == source) {
+            self.clipboard = None;
+        }
     }
     fn dnd_dropped(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &WlDataSource) {}
     fn dnd_finished(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &WlDataSource) {}

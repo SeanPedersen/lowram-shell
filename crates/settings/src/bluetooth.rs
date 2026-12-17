@@ -172,9 +172,9 @@ pub fn set_powered(powered: bool) -> Result<(), String> {
 }
 
 /// Blocks for the scan duration; run on a worker thread.
-pub fn scan() {
+pub fn scan() -> Result<(), String> {
     let timeout = std::time::Duration::from_secs(SCAN_SECONDS.parse().unwrap_or(15) + 2);
-    cmd::run(BLUETOOTHCTL, &["--timeout", SCAN_SECONDS, "scan", "on"], None, timeout);
+    outcome(cmd::run(BLUETOOTHCTL, &["--timeout", SCAN_SECONDS, "scan", "on"], None, timeout))
 }
 
 fn outcome(output: cmd::Output) -> Result<(), String> {
@@ -182,8 +182,14 @@ fn outcome(output: cmd::Output) -> Result<(), String> {
     if !failed {
         return Ok(());
     }
-    let reason = output.text.lines().find(|line| line.contains("Failed") || line.contains("rror"));
-    Err(reason.unwrap_or("Failed").trim().to_owned())
+    let details = output.text.trim();
+    let reason = details.lines().find(|line| line.contains("Failed") || line.contains("rror"));
+    match reason {
+        Some(reason) if details.starts_with(reason) => Err(details.to_owned()),
+        Some(reason) => Err(format!("{reason}\n{details}")),
+        None if details.is_empty() => Err("Failed".to_owned()),
+        None => Err(details.to_owned()),
+    }
 }
 
 pub fn connect(address: &str) -> Result<(), String> {

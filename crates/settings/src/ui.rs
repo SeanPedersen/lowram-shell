@@ -9,6 +9,10 @@ use gfx::draw::{fill_rounded, flatten_over, with_alpha};
 use gfx::{Area, Fonts, Icons, Pixmap, Weight};
 use tiny_skia::Color;
 
+pub const LOG_LINE_HEIGHT: f32 = 20.0;
+const LOG_PADDING_Y: f32 = 8.0;
+const LOG_FONT_SIZE: f32 = FONT_SIZE * DETAIL_FONT_SCALE;
+
 pub struct PromptLayout {
     pub field: Area,
     /// Eye toggle at the right end of the field.
@@ -38,6 +42,9 @@ pub struct Layout {
     pub scan: Area,
     pub viewport: Area,
     pub footer: Area,
+    pub log_toggle: Option<Area>,
+    pub log_copy: Option<Area>,
+    pub log_lines: Vec<String>,
     pub rows: Vec<RowLayout>,
     pub max_scroll: f32,
 }
@@ -46,6 +53,15 @@ impl Layout {
     pub fn hit_test(&self, x: f32, y: f32) -> Option<Hit> {
         if let Some((page, _)) = self.sidebar_items.iter().find(|(_, area)| area.contains(x, y)) {
             return Some(Hit::Page(*page));
+        }
+        if self.log_toggle.is_some_and(|toggle| toggle.contains(x, y)) {
+            return Some(Hit::ToggleLogs);
+        }
+        if self.log_copy.is_some_and(|copy| copy.contains(x, y)) {
+            return Some(Hit::CopyLogs);
+        }
+        if self.log_copy.is_some() {
+            return None;
         }
         if self.has_toggle && self.toggle.contains(x, y) {
             return Some(Hit::Toggle);
@@ -57,6 +73,10 @@ impl Layout {
             return None;
         }
         self.rows.iter().find(|row| row.area.contains(x, y)).and_then(|row| row.hit_test(x, y))
+    }
+
+    fn visible_log_lines(&self) -> usize {
+        ((self.viewport.h - 2.0 * LOG_PADDING_Y) / LOG_LINE_HEIGHT) as usize
     }
 }
 
@@ -186,7 +206,7 @@ fn layout_buttons(row: &Row, area: Area, trailing: Option<Area>, fonts: &Fonts) 
         .enumerate()
         .rev()
         .map(|(index, button)| {
-            let width = button_width(fonts, button.label);
+            let width = button.icon().map_or_else(|| button_width(fonts, button.label), |_| BUTTON_HEIGHT);
             right -= width;
             let button_area = Area::new(right, y, width, BUTTON_HEIGHT);
             right -= BUTTON_GAP;
@@ -218,6 +238,27 @@ pub fn layout(model: &Model, rows: &[Row], size: (f32, f32), fonts: &Fonts) -> L
     let scan = Area::new(scan_right - ICON_BUTTON, (HEADER_HEIGHT - ICON_BUTTON) / 2.0, ICON_BUTTON, ICON_BUTTON);
     let footer = Area::new(SIDEBAR_WIDTH, height - FOOTER_HEIGHT, width - SIDEBAR_WIDTH, FOOTER_HEIGHT);
     let viewport = Area::new(SIDEBAR_WIDTH, HEADER_HEIGHT, width - SIDEBAR_WIDTH, footer.y - HEADER_HEIGHT);
+    let log_toggle = (!model.logs.is_empty()).then(|| {
+        Area::new(content_x + content_w - INFO_BUTTON, footer.center_y() - INFO_BUTTON / 2.0, INFO_BUTTON, INFO_BUTTON)
+    });
+    let log_copy = model.logs_open.then(|| {
+        let w = button_width(fonts, "Copy logs");
+        Area::new(content_x + content_w - w, header.center_y() - BUTTON_HEIGHT / 2.0, w, BUTTON_HEIGHT)
+    });
+    let mut layout = Layout {
+        size, sidebar_items, header, toggle, has_toggle, scan, viewport, footer, log_toggle, log_copy,
+        log_lines: Vec::new(), rows: Vec::new(), max_scroll: 0.0,
+    };
+    if model.logs_open {
+        for entry in &model.logs {
+            if !layout.log_lines.is_empty() {
+                layout.log_lines.push(String::new());
+            }
+            layout.log_lines.extend(fonts.wrap(Weight::Regular, LOG_FONT_SIZE, entry, content_w, usize::MAX));
+        }
+        layout.max_scroll = layout.log_lines.len().saturating_sub(layout.visible_log_lines()) as f32 * LOG_LINE_HEIGHT;
+        return layout;
+    }
 
     let scroll = model.scroll[model.page.index()];
     let mut y = HEADER_HEIGHT - scroll;
@@ -244,7 +285,9 @@ pub fn layout(model: &Model, rows: &[Row], size: (f32, f32), fonts: &Fonts) -> L
     }
     let content_height = y + scroll - HEADER_HEIGHT;
     let max_scroll = (content_height - viewport.h).max(0.0);
-    Layout { size, sidebar_items, header, toggle, has_toggle, scan, viewport, footer, rows: placed, max_scroll }
+    layout.rows = placed;
+    layout.max_scroll = max_scroll;
+    layout
 }
 
 pub struct Painter<'a> {
@@ -339,8 +382,21 @@ fn paint_footer(p: &mut Painter, model: &Model, layout: &Layout) {
     let color = if status.is_error { destructive_text() } else { with_alpha(text(), DETAIL_OPACITY) };
     let size = FONT_SIZE * DETAIL_FONT_SCALE;
     let x = SIDEBAR_WIDTH + CONTENT_PADDING;
-    let shown = p.fonts.ellipsize(Weight::Regular, size, &status.text, layout.footer.w - 2.0 * CONTENT_PADDING);
+    let right = layout.log_toggle.map_or(layout.footer.x + layout.footer.w - CONTENT_PADDING, |toggle| toggle.x - BUTTON_GAP);
+    let shown = p.fonts.ellipsize(Weight::Regular, size, &status.text, right - x);
     p.centered_label(Weight::Regular, size, x, layout.footer.center_y(), color, &shown);
+}
+
+fn paint_logs(p: &mut Painter, model: &Model, layout: &Layout, copy: Area) {
+    let x = layout.viewport.x + CONTENT_PADDING;
+    p.centered_label(Weight::Bold, FONT_SIZE * TITLE_FONT_SCALE, x, layout.header.center_y(), text(), "Status logs");
+    let copy_label = if model.logs_copied { "Copied" } else { "Copy logs" };
+    paint_button(p, model, Hit::CopyLogs, copy, copy_label, false);
+    let first = (model.log_scroll / LOG_LINE_HEIGHT) as usize;
+    for (index, line) in layout.log_lines.iter().skip(first).take(layout.visible_log_lines()).enumerate() {
+        let y = layout.viewport.y + LOG_PADDING_Y + index as f32 * LOG_LINE_HEIGHT;
+        p.label(Weight::Regular, LOG_FONT_SIZE, x, y, text(), line);
+    }
 }
 
 fn paint_button(p: &mut Painter, model: &Model, hit: Hit, area: Area, label: &str, primary: bool) {
@@ -428,7 +484,13 @@ fn paint_item(p: &mut Painter, model: &Model, row: &Row, placed: &RowLayout) {
 
     for (index, button_area) in &placed.buttons {
         let hit = Hit::Button(placed.index, *index);
-        paint_button(p, model, hit, *button_area, row.buttons[*index].label, false);
+        let button = &row.buttons[*index];
+        if let Some(icon) = button.icon() {
+            p.shape(*button_area, PILL_RADIUS, shade(model, hit, control_idle(), control_hover()));
+            p.icon(icon, button_area.center_x(), button_area.center_y(), text());
+        } else {
+            paint_button(p, model, hit, *button_area, button.label, false);
+        }
     }
     if let (Some(area), Some(switch)) = (placed.switch, &row.switch) {
         paint_switch(p, area, switch.on, model.hover == Some(Hit::RowSwitch(placed.index)));
@@ -505,6 +567,19 @@ fn paint_empty_message(p: &mut Painter, message: &str, viewport: Area) {
 
 pub fn paint(p: &mut Painter, model: &Model, rows: &[Row], layout: &Layout) {
     p.pixmap.fill(window_background());
+    if let Some(copy) = layout.log_copy {
+        paint_logs(p, model, layout, copy);
+    } else {
+        paint_page(p, model, rows, layout);
+    }
+    paint_footer(p, model, layout);
+    if let Some(toggle) = layout.log_toggle {
+        paint_info_button(p, model, Hit::ToggleLogs, toggle, model.logs_open);
+    }
+    paint_sidebar(p, model, layout);
+}
+
+fn paint_page(p: &mut Painter, model: &Model, rows: &[Row], layout: &Layout) {
     for placed in &layout.rows {
         let visible = placed.area.y + placed.area.h > layout.viewport.y && placed.area.y < layout.viewport.y + layout.viewport.h;
         if !visible {
@@ -520,6 +595,4 @@ pub fn paint(p: &mut Painter, model: &Model, rows: &[Row], layout: &Layout) {
         paint_empty_message(p, message, layout.viewport);
     }
     paint_header(p, model, layout);
-    paint_footer(p, model, layout);
-    paint_sidebar(p, model, layout);
 }

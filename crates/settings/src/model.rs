@@ -4,6 +4,9 @@ use crate::autostart::{AutostartState, Entry, Source};
 use crate::bluetooth::{BluetoothState, Device};
 use crate::power::{MANAGED_PROFILES, PowerProfile, PowerState};
 use crate::wifi::{Network, WifiState};
+use std::collections::VecDeque;
+
+const LOG_HISTORY_LIMIT: usize = 50;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Page {
@@ -51,6 +54,7 @@ pub enum Command {
     WifiDisconnect(String),
     WifiSignIn,
     WifiForget(String),
+    WifiEdit { uuid: String, name: String },
     BluetoothConnect(String),
     BluetoothDisconnect(String),
     BluetoothPair(String),
@@ -66,6 +70,15 @@ pub enum Command {
 pub struct RowButton {
     pub label: &'static str,
     pub command: Command,
+}
+
+impl RowButton {
+    pub fn icon(&self) -> Option<&'static str> {
+        match self.command {
+            Command::WifiEdit { .. } => Some("emblem-system-symbolic"),
+            _ => None,
+        }
+    }
 }
 
 /// On/off switch at the right end of a row.
@@ -135,6 +148,8 @@ pub enum Hit {
     PromptReveal,
     PromptConnect,
     PromptCancel,
+    ToggleLogs,
+    CopyLogs,
 }
 
 /// Inline password entry under one Wi-Fi row. The typed text lives only here and is moved
@@ -171,6 +186,10 @@ pub struct Model {
     /// SSID and password currently shown in clear text.
     pub revealed: Option<(String, String)>,
     pub status: Option<Status>,
+    pub logs: VecDeque<String>,
+    pub logs_open: bool,
+    pub log_scroll: f32,
+    pub logs_copied: bool,
     pub hover: Option<Hit>,
     pub pressed: Option<Hit>,
 }
@@ -191,6 +210,10 @@ impl Model {
             expanded: None,
             revealed: None,
             status: None,
+            logs: VecDeque::new(),
+            logs_open: false,
+            log_scroll: 0.0,
+            logs_copied: false,
             hover: None,
             pressed: None,
         }
@@ -202,6 +225,7 @@ impl Model {
         self.expanded = None;
         self.revealed = None;
         self.status = None;
+        self.logs_open = false;
     }
 
     pub fn toggle_expanded(&mut self, key: &str) {
@@ -263,7 +287,28 @@ impl Model {
     }
 
     pub fn set_status(&mut self, text: impl Into<String>, is_error: bool) {
-        self.status = Some(Status { text: text.into(), is_error });
+        self.set_status_with_details(text, is_error, "");
+    }
+
+    pub fn set_status_with_details(&mut self, text: impl Into<String>, is_error: bool, details: &str) {
+        let text = text.into();
+        let summary = text.lines().next().unwrap_or_default().to_owned();
+        let details = details.trim();
+        let entry = if details.is_empty() || details == text {
+            text
+        } else {
+            format!("{text}\n{details}")
+        };
+        if self.logs.len() == LOG_HISTORY_LIMIT {
+            self.logs.pop_back();
+        }
+        self.logs.push_front(entry);
+        self.logs_copied = false;
+        self.status = Some(Status { text: summary, is_error });
+    }
+
+    pub fn scroll_offset(&mut self) -> &mut f32 {
+        if self.logs_open { &mut self.log_scroll } else { &mut self.scroll[self.page.index()] }
     }
 }
 
@@ -312,7 +357,7 @@ fn wifi_row(network: &Network) -> Row {
         (_, true) => "Saved",
         _ => "Available",
     };
-    let security = if network.secured { network.security_short() } else { "Open".to_owned() };
+    let security = network.security_short();
     // The connected row shares its width with two buttons; its band is in the details.
     let band = network.band().filter(|_| !network.connected);
     let detail = [Some(state), Some(security.as_str()), band].into_iter().flatten().collect::<Vec<_>>().join(" · ");
@@ -326,6 +371,12 @@ fn wifi_row(network: &Network) -> Row {
     // A third button would squeeze out the title; Forget returns after signing in.
     if network.saved && !network.needs_sign_in {
         buttons.push(RowButton { label: "Forget", command: Command::WifiForget(network.ssid.clone()) });
+    }
+    if let Some(uuid) = &network.profile_uuid {
+        buttons.push(RowButton {
+            label: "Connection settings",
+            command: Command::WifiEdit { uuid: uuid.clone(), name: network.ssid.clone() },
+        });
     }
     let primary = match (network.connected, network.saved || !network.secured) {
         (true, _) => None,
@@ -712,6 +763,26 @@ mod tests {
         assert_eq!(row.primary, None);
         let labels: Vec<_> = row.buttons.iter().map(|b| b.label).collect();
         assert_eq!(labels, ["Disconnect", "Forget"]);
+    }
+
+    #[test]
+    fn saved_network_gear_identifies_the_profile_by_uuid() {
+        let network = Network {
+            profile_uuid: Some("home-uuid".to_owned()),
+            ..network("Home", true, true, true)
+        };
+        let row = wifi_row(&network);
+        let gear = row.buttons.iter().find(|button| button.icon().is_some()).expect("profile gear");
+        assert_eq!(gear.command, Command::WifiEdit { uuid: "home-uuid".into(), name: "Home".into() });
+    }
+
+    #[test]
+    fn status_summary_keeps_full_diagnostics_in_session_history() {
+        let mut model = Model::new(Page::Wifi);
+        model.set_status_with_details("Could not connect", true, "Error: association failed\nDevice timed out");
+        assert_eq!(model.status.as_ref().unwrap().text, "Could not connect");
+        model.switch_page(Page::Power);
+        assert_eq!(model.logs[0], "Could not connect\nError: association failed\nDevice timed out");
     }
 
     #[test]

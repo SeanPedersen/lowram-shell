@@ -69,7 +69,8 @@ fn run(verb: &str, unit: &str) -> Result<(), String> {
     if output.success {
         return Ok(());
     }
-    let reason = output.text.lines().find(|line| !line.trim().is_empty()).unwrap_or("timed out").trim().to_owned();
+    let reason = output.text.trim();
+    let reason = if reason.is_empty() { "Failed" } else { reason };
     Err(format!("systemctl {verb} {unit}: {reason}"))
 }
 

@@ -26,6 +26,10 @@ sudo pacman -S --needed rust labwc swaybg libxkbcommon adwaita-fonts adwaita-ico
   wireplumber networkmanager bluez bluez-utils power-profiles-daemon upower
 ```
 
+The gear beside a saved Wi-Fi network opens its profile, including Wi-Fi security,
+in `nm-connection-editor`. Install that package for the graphical editor. If it is
+absent, Settings can open NetworkManager's `nmtui-edit` in a supported terminal.
+
 ### 2. Build and copy the programs
 
 ```sh
