@@ -1,0 +1,7 @@
+[Desktop Entry]
+Type=Application
+Name=LowRAM Settings
+Exec=lowram-settings
+Icon=lowram-settings
+Terminal=false
+Categories=Settings;

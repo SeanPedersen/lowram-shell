@@ -39,6 +39,10 @@ cargo build --release
 for program in system-menu dock topbar notifications lowram-settings lowram-lock; do
   install -Dm755 target/release/$program ~/.local/bin/$program
 done
+install -Dm644 packaging/settings/lowram-settings.svg \
+  "${XDG_DATA_HOME:-$HOME/.local/share}/icons/hicolor/scalable/apps/lowram-settings.svg"
+install -Dm644 packaging/settings/lowram-settings.desktop \
+  "${XDG_DATA_HOME:-$HOME/.local/share}/applications/lowram-settings.desktop"
 ```
 
 ### 3. Check that unlocking works
