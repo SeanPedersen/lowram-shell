@@ -7,13 +7,14 @@ use crate::{autostart, bluetooth, power, wifi};
 use gfx::{Fonts, Icons, Pixmap};
 use std::path::PathBuf;
 
-const ICON_THEME_DIRS: [&str; 6] = [
+const ICON_THEME_DIRS: [&str; 7] = [
     "/usr/share/icons/Adwaita/symbolic/status",
     "/usr/share/icons/Adwaita/symbolic/devices",
     "/usr/share/icons/Adwaita/symbolic/actions",
     "/usr/share/icons/Adwaita/symbolic/ui",
     "/usr/share/icons/Adwaita/symbolic/categories",
     "/usr/share/icons/Adwaita/symbolic/mimetypes",
+    "/usr/share/icons/Adwaita/symbolic/legacy",
 ];
 const DUMP_SCALE: f32 = 2.0;
 
