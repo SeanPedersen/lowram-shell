@@ -2,6 +2,7 @@
 //! Passwords go through stdin (`nmcli --ask`), never argv.
 
 use crate::cmd::{self, CONNECT_TIMEOUT, QUICK_TIMEOUT};
+use crate::portal::{self, Access};
 use std::io::ErrorKind;
 use std::process::{Command, Stdio};
 use std::time::Duration;
@@ -14,8 +15,8 @@ const SIGNAL_OK: u32 = 25;
 
 const BAND_5_GHZ_FROM_MHZ: u32 = 4900;
 const BAND_6_GHZ_FROM_MHZ: u32 = 5925;
-/// Plain HTTP, so a captive portal can redirect it to its welcome page.
-const PORTAL_PROBE_URL: &str = "http://nmcheck.gnome.org/";
+/// Last resort when the portal does not name its page; fails in browsers with HTTPS-only mode.
+const PORTAL_FALLBACK_URL: &str = "http://nmcheck.gnome.org/";
 const OPEN_SECURITY_MARKER: &str = "--";
 /// nmcli gives up on its own before `CONNECT_TIMEOUT` kills it, so it can still clean up.
 const NMCLI_WAIT: Duration = Duration::from_secs(30);
@@ -343,25 +344,35 @@ fn is_blocked(connectivity: &str) -> bool {
     matches!(connectivity.trim(), "portal" | "limited")
 }
 
-/// Opens the welcome page in the browser; does not wait for it.
+/// Opens the portal's welcome page on request.
 pub fn open_sign_in_page() -> Result<(), String> {
+    match portal::detect() {
+        Access::Online => Err("Already online, no sign-in needed".to_owned()),
+        Access::Portal(url) => open_in_browser(&url),
+        Access::Unknown => open_in_browser(PORTAL_FALLBACK_URL),
+    }
+}
+
+/// Probes the fresh connection and opens the welcome page if it is blocked.
+pub fn sign_in_if_blocked() -> Result<(), String> {
+    match portal::detect() {
+        Access::Online => Ok(()),
+        Access::Portal(url) => open_in_browser(&url),
+        Access::Unknown if is_blocked(&cmd::read(NMCLI, &["networking", "connectivity"])) => open_in_browser(PORTAL_FALLBACK_URL),
+        Access::Unknown => Ok(()),
+    }
+}
+
+/// Does not wait for the browser.
+fn open_in_browser(url: &str) -> Result<(), String> {
     Command::new("xdg-open")
-        .arg(PORTAL_PROBE_URL)
+        .arg(url)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()
         .map(drop)
         .map_err(|error| format!("Cannot open a browser: {error}"))
-}
-
-/// Probes the fresh connection and opens the welcome page if it is blocked.
-pub fn sign_in_if_blocked() -> Result<(), String> {
-    let state = cmd::run(NMCLI, &["networking", "connectivity", "check"], None, QUICK_TIMEOUT);
-    if !is_blocked(&state.text) {
-        return Ok(());
-    }
-    open_sign_in_page()
 }
 
 pub fn rescan() -> Result<(), String> {

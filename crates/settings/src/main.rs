@@ -9,6 +9,7 @@ mod autostart;
 mod bluetooth;
 mod cmd;
 mod model;
+mod portal;
 mod power;
 mod render;
 mod theme;
