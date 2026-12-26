@@ -1,6 +1,7 @@
 //! System D-Bus worker thread: shares one system bus connection for all reactive system hooks:
 //! - Per-profile lid-switch inhibitor (`UPower.PowerProfiles` + `login1.Manager` + `power.conf`)
 //! - Instant Wi-Fi status notifications (`NetworkManager` device and manager state signals)
+//! - Instant battery / charger notifications (`UPower` device and daemon property signals)
 //! - Instant Bluetooth status tracking (`org.bluez` ObjectManager + Adapter/Device property signals)
 //!
 //! Fully reactive: zero polling and zero idle wakeups.
@@ -19,6 +20,11 @@ const NM_SERVICE: &str = "org.freedesktop.NetworkManager";
 const NM_PATH: &str = "/org/freedesktop/NetworkManager";
 const NM_DEVICE_INTERFACE: &str = "org.freedesktop.NetworkManager.Device";
 const NM_WIFI_KEYS: [&str; 5] = ["WirelessEnabled", "State", "PrimaryConnection", "ActiveConnections", "Connectivity"];
+
+const UPOWER_PATH_NAMESPACE: &str = "/org/freedesktop/UPower";
+const UPOWER_INTERFACE: &str = "org.freedesktop.UPower";
+const UPOWER_DEVICE_INTERFACE: &str = "org.freedesktop.UPower.Device";
+const UPOWER_DEVICE_KEYS: [&str; 3] = ["State", "Percentage", "Online"];
 
 const BLUEZ_SERVICE: &str = "org.bluez";
 const BLUEZ_PATH_NAMESPACE: &str = "/org/bluez";
@@ -43,6 +49,7 @@ trait BluezObjects {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SystemEvent {
     WifiChanged,
+    BatteryChanged,
     Bluetooth(Bluetooth),
 }
 
@@ -50,6 +57,7 @@ enum Input {
     Profile(String),
     ConfigChanged,
     WifiChanged,
+    BatteryChanged,
     BluetoothChanged,
 }
 
@@ -112,6 +120,32 @@ async fn nm_manager_stream(connection: &Connection) -> zbus::Result<BoxStream<'s
             let (interface, changed, _): (String, PropertyMap, Vec<String>) = message.body().deserialize().ok()?;
             let relevant = interface == NM_SERVICE && NM_WIFI_KEYS.iter().any(|key| changed.contains_key(*key));
             relevant.then_some(Input::WifiChanged)
+        })
+        .boxed())
+}
+
+/// UPower also reports voltage / rate / update time every few seconds to minutes; those are ignored.
+fn is_battery_change(interface: &str, changed: &PropertyMap) -> bool {
+    match interface {
+        UPOWER_INTERFACE => changed.contains_key("OnBattery"),
+        UPOWER_DEVICE_INTERFACE => UPOWER_DEVICE_KEYS.iter().any(|key| changed.contains_key(*key)),
+        _ => false,
+    }
+}
+
+async fn upower_stream(connection: &Connection) -> zbus::Result<BoxStream<'static, Input>> {
+    let rule = MatchRule::builder()
+        .msg_type(MessageType::Signal)
+        .interface(PROPERTIES_INTERFACE)
+        .member("PropertiesChanged")
+        .path_namespace(UPOWER_PATH_NAMESPACE)
+        .build()?;
+    let messages = MessageStream::for_match_rule(rule, connection, None).await?;
+    Ok(messages
+        .filter_map(|message| async move {
+            let message = message.ok()?;
+            let (interface, changed, _): (String, PropertyMap, Vec<String>) = message.body().deserialize().ok()?;
+            is_battery_change(&interface, &changed).then_some(Input::BatteryChanged)
         })
         .boxed())
 }
@@ -207,6 +241,9 @@ async fn run(events: Sender<SystemEvent>, config_changed: UnboundedReceiver<()>)
     if let Ok(stream) = nm_manager_stream(&connection).await {
         streams.push(stream);
     }
+    if let Ok(stream) = upower_stream(&connection).await {
+        streams.push(stream);
+    }
     if let Ok(stream) = bluez_properties_stream(&connection).await {
         streams.push(stream);
     }
@@ -234,6 +271,9 @@ async fn run(events: Sender<SystemEvent>, config_changed: UnboundedReceiver<()>)
             }
             Input::WifiChanged => {
                 let _ = events.send(SystemEvent::WifiChanged);
+            }
+            Input::BatteryChanged => {
+                let _ = events.send(SystemEvent::BatteryChanged);
             }
             Input::BluetoothChanged => {
                 let current = match &bluez {
@@ -288,6 +328,16 @@ mod tests {
         device_ifaces.insert(BLUEZ_DEVICE_INTERFACE.to_owned(), device_props);
         map.insert(device_path, device_ifaces);
         map
+    }
+
+    #[test]
+    fn battery_changes_ignore_periodic_measurements() {
+        let changed = |key: &str| PropertyMap::from([(key.to_owned(), bool_var(true))]);
+        assert!(is_battery_change(UPOWER_DEVICE_INTERFACE, &changed("State")));
+        assert!(is_battery_change(UPOWER_DEVICE_INTERFACE, &changed("Percentage")));
+        assert!(is_battery_change(UPOWER_INTERFACE, &changed("OnBattery")));
+        assert!(!is_battery_change(UPOWER_DEVICE_INTERFACE, &changed("EnergyRate")));
+        assert!(!is_battery_change("org.freedesktop.UPower.PowerProfiles", &changed("ActiveProfile")));
     }
 
     #[test]

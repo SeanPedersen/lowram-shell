@@ -1,6 +1,6 @@
 //! Battery, Wi-Fi and Bluetooth state shown in the top bar.
-//! Battery and Wi-Fi are read from sysfs / procfs; Wi-Fi refreshes both on the minute tick and
-//! immediately on NetworkManager D-Bus signals, while Bluetooth is tracked reactively via BlueZ.
+//! Battery and Wi-Fi are read from sysfs / procfs, both on the minute tick and immediately on
+//! UPower / NetworkManager D-Bus signals, while Bluetooth is tracked reactively via BlueZ.
 
 use std::fs;
 use std::path::Path;
@@ -50,7 +50,7 @@ fn read_trimmed(path: &Path) -> Option<String> {
     fs::read_to_string(path).ok().map(|content| content.trim().to_owned())
 }
 
-fn read_battery() -> Option<Battery> {
+pub fn read_battery() -> Option<Battery> {
     let entry = fs::read_dir(POWER_SUPPLY_DIR)
         .ok()?
         .flatten()

@@ -303,6 +303,14 @@ impl App {
                 self.status.wifi = wifi;
                 self.draw_bar();
             }
+            SystemEvent::BatteryChanged => {
+                let battery = status::read_battery();
+                if battery == self.status.battery {
+                    return;
+                }
+                self.status.battery = battery;
+                self.draw_bar();
+            }
             SystemEvent::Bluetooth(bluetooth) => {
                 if bluetooth == self.status.bluetooth {
                     return;
