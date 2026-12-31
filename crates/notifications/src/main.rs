@@ -4,6 +4,8 @@
 //!
 //! Usage: `notifications [--dump <file.png>]`
 
+#![forbid(unsafe_code)]
+
 mod app;
 mod bus;
 mod icon;

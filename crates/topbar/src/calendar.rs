@@ -64,14 +64,19 @@ impl Month {
     }
 
     fn broken_down(self, weekday_sunday_zero: i32) -> libc::tm {
-        // SAFETY: an all-zero `tm` is a valid value (null zone pointer).
-        let mut broken_down: libc::tm = unsafe { std::mem::zeroed() };
-        broken_down.tm_year = self.year - TM_YEAR_BASE;
-        broken_down.tm_mon = self.month as i32 - 1;
-        broken_down.tm_mday = 1;
-        broken_down.tm_hour = NOON_HOUR;
-        broken_down.tm_wday = weekday_sunday_zero;
-        broken_down
+        libc::tm {
+            tm_year: self.year - TM_YEAR_BASE,
+            tm_mon: self.month as i32 - 1,
+            tm_mday: 1,
+            tm_hour: NOON_HOUR,
+            tm_min: 0,
+            tm_sec: 0,
+            tm_wday: weekday_sunday_zero,
+            tm_yday: 0,
+            tm_isdst: 0,
+            tm_gmtoff: 0,
+            tm_zone: std::ptr::null(),
+        }
     }
 
     pub fn title(self) -> String {

@@ -7,6 +7,8 @@
 //! Exit status: 0 authorized, 1 cancelled, 2 failed.
 //! Usage: `lowram-polkit-dialog [--dump prompt|root|checking|error <file.png>]`
 
+#![forbid(unsafe_code)]
+
 mod app;
 mod helper;
 mod model;

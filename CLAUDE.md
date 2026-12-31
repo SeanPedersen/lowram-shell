@@ -70,4 +70,4 @@ Notifications: ~3.2 MB PSS idle, ~4.2 MB with cards shown (mako: ~0.2 MB PSS / 5
 
 ## Conventions
 
-Pure functions where possible, early returns, named constants for design tokens, module docstrings at file top. Release profile is size-optimised (`opt-level = "s"`, LTO, `panic = "abort"`).
+Pure functions where possible, early returns, named constants for design tokens, module docstrings at file top. Safe Rust by default: `unsafe_code = "deny"` in `[workspace.lints]` (new crates need `[lints] workspace = true`), and every crate except `gfx` and `lock` has `#![forbid(unsafe_code)]`. Only `gfx::clock` (locale-aware `strftime`) and `lock::pam` (libpam FFI) opt out, with `#[allow(unsafe_code)]` at their `mod` line; use `nix` / `zeroize` for syscalls and wiping instead of raw `libc` calls. Release profile is size-optimised (`opt-level = "s"`, LTO, `panic = "abort"`).

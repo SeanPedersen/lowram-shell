@@ -9,6 +9,7 @@
 mod account;
 mod config;
 mod daemon;
+#[allow(unsafe_code)]
 mod pam;
 mod terminal;
 mod wallpaper;

@@ -1,6 +1,8 @@
 //! Password buffer: allocated once (so typing never leaves copies behind on reallocation)
 //! and overwritten with zeros when cleared or dropped.
 
+use zeroize::Zeroize;
+
 const CAPACITY_BYTES: usize = 512;
 
 pub struct Secret {
@@ -27,12 +29,12 @@ impl Secret {
     pub fn pop(&mut self) {
         let Some(last) = self.as_str().chars().next_back() else { return };
         let keep = self.bytes.len() - last.len_utf8();
-        wipe(&mut self.bytes[keep..]);
+        self.bytes[keep..].zeroize();
         self.bytes.truncate(keep);
     }
 
     pub fn clear(&mut self) {
-        wipe(&mut self.bytes);
+        self.bytes.as_mut_slice().zeroize();
         self.bytes.clear();
     }
 
@@ -51,14 +53,7 @@ impl Secret {
 
 impl Drop for Secret {
     fn drop(&mut self) {
-        wipe(&mut self.bytes);
-    }
-}
-
-fn wipe(bytes: &mut [u8]) {
-    for byte in bytes {
-        // SAFETY: `byte` is a valid, exclusive reference; volatile keeps the write from being optimised away.
-        unsafe { std::ptr::write_volatile(byte, 0) };
+        self.bytes.as_mut_slice().zeroize();
     }
 }
 

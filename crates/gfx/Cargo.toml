@@ -8,3 +8,6 @@ ab_glyph = "0.2.32"
 libc = "0.2"
 resvg = { version = "0.50.0", default-features = false }
 tiny-skia = "0.12.0"
+
+[lints]
+workspace = true

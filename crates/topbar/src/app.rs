@@ -38,7 +38,6 @@ use smithay_client_toolkit::{
     },
     shm::{Shm, ShmHandler, slot::SlotPool},
 };
-use std::os::fd::AsRawFd;
 use std::path::PathBuf;
 use std::time::Duration;
 use wayland_client::{
@@ -183,12 +182,11 @@ fn insert_clock_timer(event_loop: &EventLoop<App>) -> Result<(), String> {
 
 fn insert_text_watch(event_loop: &EventLoop<App>) -> Result<(), String> {
     let path = bartext::path().ok_or("HOME is not set")?;
-    let fd = watch::watch_writes(&path).ok_or("cannot watch the bartext file")?;
-    let raw_fd = fd.as_raw_fd();
+    let inotify = watch::watch_writes(&path).ok_or("cannot watch the bartext file")?;
     event_loop
         .handle()
-        .insert_source(Generic::new(fd, Interest::READ, Mode::Level), move |_, _, app| {
-            watch::drain(raw_fd);
+        .insert_source(Generic::new(inotify, Interest::READ, Mode::Level), |_, inotify, app| {
+            watch::drain(inotify);
             app.refresh_text();
             Ok(PostAction::Continue)
         })
@@ -198,10 +196,9 @@ fn insert_text_watch(event_loop: &EventLoop<App>) -> Result<(), String> {
 
 fn insert_power_watch(event_loop: &EventLoop<App>, notify: UnboundedSender<()>) {
     let Some(dir) = power_inhibit::config_dir() else { return };
-    let Some(fd) = watch::watch_dir_writes(&dir) else { return };
-    let raw_fd = fd.as_raw_fd();
-    let _ = event_loop.handle().insert_source(Generic::new(fd, Interest::READ, Mode::Level), move |_, _, _| {
-        watch::drain(raw_fd);
+    let Some(inotify) = watch::watch_dir_writes(&dir) else { return };
+    let _ = event_loop.handle().insert_source(Generic::new(inotify, Interest::READ, Mode::Level), move |_, inotify, _| {
+        watch::drain(inotify);
         let _ = notify.unbounded_send(());
         Ok(PostAction::Continue)
     });

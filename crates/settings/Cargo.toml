@@ -12,3 +12,6 @@ wayland-client = "0.31.15"
 [[bin]]
 name = "lowram-settings"
 path = "src/main.rs"
+
+[lints]
+workspace = true

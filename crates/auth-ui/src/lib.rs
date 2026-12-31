@@ -3,6 +3,8 @@
 //!
 //! `state` (pure model and input handling) -> `ui` (pure layout, paint, hit-test) -> `shell` (Wayland).
 
+#![forbid(unsafe_code)]
+
 mod backdrop;
 mod dump;
 mod secret;

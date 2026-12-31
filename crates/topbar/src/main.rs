@@ -1,6 +1,8 @@
 //! Low-RAM top bar for wlroots compositors: custom text on the left (`bartext`), the clock and
 //! date centered on the screen, and a power button that toggles the system menu on the right.
 
+#![forbid(unsafe_code)]
+
 mod app;
 mod bartext;
 mod calendar;

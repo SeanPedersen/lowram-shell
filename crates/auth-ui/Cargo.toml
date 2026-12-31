@@ -9,4 +9,8 @@ smithay-client-toolkit = "0.20"
 tiny-skia = "0.12.0"
 wayland-client = "0.31.15"
 wayland-protocols-wlr = { version = "0.3", features = ["client"] }
+zeroize = { version = "1.9.2", default-features = false }
 zune-jpeg = "0.5"
+
+[lints]
+workspace = true

@@ -4,6 +4,8 @@
 //!
 //! Usage: `system-menu [--preload | --volume raise|lower|mute | --dump <file.png> | --dump-osd <file.png>]`
 
+#![forbid(unsafe_code)]
+
 mod app;
 mod backends;
 mod ipc;

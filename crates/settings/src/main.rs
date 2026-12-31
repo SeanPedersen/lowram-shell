@@ -4,6 +4,8 @@
 //!
 //! Usage: `lowram-settings [wifi|bluetooth|power|autostart | --dump <page> <file.png> [--prompt|--prompt-shown] [--expand]]`
 
+#![forbid(unsafe_code)]
+
 mod app;
 mod autostart;
 mod bluetooth;

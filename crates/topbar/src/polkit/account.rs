@@ -1,26 +1,13 @@
 //! Local accounts: whose password the dialog asks for.
 
-use std::ffi::CStr;
-
-const PASSWD_BUFFER_BYTES: usize = 16 * 1024;
+use nix::unistd::{Uid, User};
 
 pub fn current_uid() -> u32 {
-    // SAFETY: getuid has no preconditions and cannot fail.
-    unsafe { libc::getuid() }
+    Uid::current().as_raw()
 }
 
 pub fn user_name(uid: u32) -> Option<String> {
-    let mut buffer = vec![0; PASSWD_BUFFER_BYTES];
-    let mut entry = std::mem::MaybeUninit::<libc::passwd>::uninit();
-    let mut found = std::ptr::null_mut();
-    // SAFETY: all pointers are valid for the call and the buffer length is passed along.
-    let status = unsafe { libc::getpwuid_r(uid, entry.as_mut_ptr(), buffer.as_mut_ptr(), buffer.len(), &mut found) };
-    if status != 0 || found.is_null() {
-        return None;
-    }
-    // SAFETY: `found` points to the filled entry, whose strings live in `buffer`.
-    let name = unsafe { CStr::from_ptr((*found).pw_name) };
-    name.to_str().ok().map(str::to_owned)
+    User::from_uid(Uid::from_raw(uid)).ok().flatten().map(|user| user.name)
 }
 
 /// Like GNOME: your own account if it may authorize, else root, else the first candidate.

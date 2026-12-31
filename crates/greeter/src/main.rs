@@ -3,6 +3,8 @@
 //!
 //! Usage: `lowram-greeter` (needs `GREETD_SOCK`) or `lowram-greeter --dump <screen> <file.png>`.
 
+#![forbid(unsafe_code)]
+
 mod greetd;
 mod memory;
 mod sessions;

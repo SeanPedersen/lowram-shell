@@ -2,6 +2,10 @@
 resolver = "3"
 members = ["crates/gfx", "crates/system-menu", "crates/dock", "crates/topbar", "crates/settings", "crates/notifications", "crates/auth-ui", "crates/lock", "crates/greeter", "crates/polkit-dialog"]
 
+# Modules that need FFI without a safe wrapper opt out with `#[allow(unsafe_code)]` at their `mod` line.
+[workspace.lints.rust]
+unsafe_code = "deny"
+
 [profile.release]
 opt-level = "s"
 lto = true

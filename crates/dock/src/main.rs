@@ -1,6 +1,8 @@
 //! Low-RAM dock for wlroots compositors: pinned favorites plus running apps, intellihide and a
 //! bottom-edge hover strip, all in one process (replaces ironbar, dock-hotspot and dock-intellihide).
 
+#![forbid(unsafe_code)]
+
 mod app;
 mod config;
 mod desktop;
