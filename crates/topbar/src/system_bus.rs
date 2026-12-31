@@ -3,9 +3,11 @@
 //! - Instant Wi-Fi status notifications (`NetworkManager` device and manager state signals)
 //! - Instant battery / charger notifications (`UPower` device and daemon property signals)
 //! - Instant Bluetooth status tracking (`org.bluez` ObjectManager + Adapter/Device property signals)
+//! - polkit authentication agent (`polkit`), as a task of its own
 //!
 //! Fully reactive: zero polling and zero idle wakeups.
 
+use crate::polkit;
 use crate::power_inhibit::{self, LoginManagerProxy, PowerProfilesProxy};
 use crate::status::Bluetooth;
 use futures_channel::mpsc::{UnboundedReceiver, UnboundedSender, unbounded};
@@ -204,9 +206,13 @@ async fn bluez_owner_stream(connection: &Connection) -> zbus::Result<BoxStream<'
 
 async fn run(events: Sender<SystemEvent>, config_changed: UnboundedReceiver<()>) -> zbus::Result<()> {
     let connection = Connection::system().await?;
+    let ((), result) = futures_util::join!(polkit::run(&connection), forward_events(&connection, events, config_changed));
+    result
+}
 
-    let profiles = PowerProfilesProxy::new(&connection).await.ok();
-    let login = LoginManagerProxy::new(&connection).await.ok();
+async fn forward_events(connection: &Connection, events: Sender<SystemEvent>, config_changed: UnboundedReceiver<()>) -> zbus::Result<()> {
+    let profiles = PowerProfilesProxy::new(connection).await.ok();
+    let login = LoginManagerProxy::new(connection).await.ok();
     let mut policy = power_inhibit::read_policy();
     let mut active_profile = match &profiles {
         Some(proxy) => proxy.active_profile().await.unwrap_or_default(),
@@ -217,7 +223,7 @@ async fn run(events: Sender<SystemEvent>, config_changed: UnboundedReceiver<()>)
         power_inhibit::reconcile(login, &mut held_lock, policy.should_inhibit(&active_profile)).await;
     }
 
-    let bluez = BluezObjectsProxy::new(&connection).await.ok();
+    let bluez = BluezObjectsProxy::new(connection).await.ok();
     let mut last_bluetooth = match &bluez {
         Some(proxy) => query_bluetooth(proxy).await,
         None => Bluetooth::Off,
@@ -235,22 +241,22 @@ async fn run(events: Sender<SystemEvent>, config_changed: UnboundedReceiver<()>)
             .boxed();
         streams.push(stream);
     }
-    if let Ok(stream) = nm_device_stream(&connection).await {
+    if let Ok(stream) = nm_device_stream(connection).await {
         streams.push(stream);
     }
-    if let Ok(stream) = nm_manager_stream(&connection).await {
+    if let Ok(stream) = nm_manager_stream(connection).await {
         streams.push(stream);
     }
-    if let Ok(stream) = upower_stream(&connection).await {
+    if let Ok(stream) = upower_stream(connection).await {
         streams.push(stream);
     }
-    if let Ok(stream) = bluez_properties_stream(&connection).await {
+    if let Ok(stream) = bluez_properties_stream(connection).await {
         streams.push(stream);
     }
-    if let Ok(stream) = bluez_objects_stream(&connection).await {
+    if let Ok(stream) = bluez_objects_stream(connection).await {
         streams.push(stream);
     }
-    if let Ok(stream) = bluez_owner_stream(&connection).await {
+    if let Ok(stream) = bluez_owner_stream(connection).await {
         streams.push(stream);
     }
     let mut inputs = stream::select_all(streams);

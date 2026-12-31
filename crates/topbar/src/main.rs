@@ -8,6 +8,7 @@ mod calendar_ui;
 mod clock;
 mod launch;
 mod menu_ui;
+mod polkit;
 mod power_inhibit;
 mod preview;
 mod status;

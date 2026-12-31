@@ -35,6 +35,12 @@ Low-RAM & CPU Rust replacements for GTK/Python/Qt shell components on labwc (wlr
 
 - `crates/greeter` — `lowram-greeter` for greetd (replaces the GDM greeter), hosted by a bare labwc. `greetd.rs` IPC + dialogue (unit-tested with a scripted transport), `sessions.rs` Wayland sessions only (started through the user's login shell; no built-in default session: last used per user, else first by name; `install.sh` seeds it from GDM's AccountsService choice), `users.rs`, `memory.rs` (`/var/cache/lowram-greeter/state`). `--dump users|prompt|error|power|sessions out.png`. System files in `packaging/greeter/`. The VT shows through during the greeter → session handoff, so `session.sh` blanks it and both compositors log to the journal (`systemd-cat`).
 
+- `crates/polkit-dialog` — `lowram-polkit-dialog`, the password dialog for `pkexec`, `systemctl`, disk/package tools (replaces lxqt-policykit / GNOME Shell's). Not resident: `topbar` is the session's polkit agent and starts it per request. polkit must have an agent registered before a request arrives (no D-Bus activation), hence the split.
+  - `topbar/src/polkit/`: `mod.rs` registers on the shared system bus connection for `XDG_SESSION_ID` (again when polkitd restarts), one dialog at a time, `BeginAuthentication` returns after the dialog ended; `dialog.rs` spawns the sibling binary, writes NUL-terminated `cookie, user, own|other, message` to its stdin and maps the exit status (0 authorized, 1 cancelled, else failed); `account.rs` whose password (own account if allowed, else root, else first). The pipe stays open: closing it (request withdrawn, topbar died) closes the dialog. Without the binary next to `topbar`, or with another agent registered, only this feature is off (logged to stderr). polkitd matches the password check by uid + cookie, not by process, so the child may do it.
+  - Dialog: `request.rs` stdin format, `helper.rs` password check via polkit's root helper: the `/run/polkit/agent-helper.socket` line protocol (polkit 127+), else the setuid `polkit-agent-helper-1` (unit-tested with a scripted helper), `model.rs` pure state, `ui.rs` pure layout/paint/hit-test, `app.rs` Wayland + calloop: card on `Layer::Overlay` with exclusive keyboard focus, one dim backdrop per output (a 1x1 buffer stretched by `wp_viewporter`).
+  - The helper starts only when a password is submitted (unlike libpolkit-agent): aborting an open PAM prompt can count as a failed login for `pam_faillock`. Consequence: password first, further PAM prompts (one-time codes) afterwards; no fingerprint-only login. Empty passwords are never submitted. polkitd passes agents only PIDs as details; for `pkexec` the message contains the command.
+  - `--dump prompt|root|checking|error out.png`. Test without side effects: `pkcheck --action-id org.freedesktop.policykit.exec --process $$ --allow-user-interaction`.
+
 - Testing lock/greeter: never lock the live session while developing; run them in a headless labwc (`WLR_BACKENDS=headless`, private `XDG_RUNTIME_DIR`). Wrong-password tests hit real PAM: `pam_faillock` locks the account (including sudo) for 10 min after 3 failures, so send at most one per 15 min or use the scripted greetd transport.
 
 ## Usage
@@ -48,13 +54,15 @@ Low-RAM & CPU Rust replacements for GTK/Python/Qt shell components on labwc (wlr
 
 ## Stack
 
-Rust 2024, cargo workspace, `smithay-client-toolkit` 0.20 (0.21 dropped the `delegate_*` macros), `calloop`, `tiny-skia`, `ab_glyph`, `resvg` (no text/image features). No GTK. D-Bus: `topbar` (tray) and `notifications` use `zbus`; other backends shell out as before.
+Rust 2024, cargo workspace, `smithay-client-toolkit` 0.20 (0.21 dropped the `delegate_*` macros), `calloop`, `tiny-skia`, `ab_glyph`, `resvg` (no text/image features). No GTK. D-Bus: `topbar` (tray, system bus, polkit agent) and `notifications` use `zbus`; other backends shell out as before.
 
 ## Measured (PSS)
 
 Python/GTK4 system-menu: ~58 MB, Rust: ~4 MB. ironbar ~61 MB + dock-hotspot ~44 MB + dock-intellihide ~8 MB, Rust dock: ~4 MB. swayosd-server ~88 MB RSS replaced by ~0 MB extra in system-menu (resident ~3.5 MB PSS with OSD visible).
 
 Greeter: ~7 MB PSS and locker: ~11 MB PSS (headless 1280x720; buffers grow with resolution), lock daemon ~2.4 MB. Login screen peak for the whole greeter user slice (cgroup, real hardware): 384 MB, GDM's: 1.1 GB.
+
+Polkit: agent inside `topbar` ~0.5 MB PSS extra (up to ~1 MB after use), dialog ~3.6 MB only while open (a resident standalone agent took 3.2 MB).
 
 Settings window: ~6 MB PSS while open (0 when closed; not resident).
 

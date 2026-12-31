@@ -10,6 +10,7 @@ Low-RAM Rust replacements for GTK/Python/Qt shell components on wlroots composit
 | `crates/notifications` | mako | Notification daemon (`org.freedesktop.Notifications`): cards top-right with icons, actions, close button, "Clear all"; hover pauses expiry |
 | `crates/greeter` | GDM login screen | GNOME-style greeter for greetd: user list, password, session picker, power menu |
 | `crates/lock` | GNOME lock screen | `lowram-lock`: session locker with blurred wallpaper; daemon locks on idle and suspend |
+| `crates/polkit-dialog` | GNOME's / lxqt-policykit's password dialog | `lowram-polkit-dialog`: asks for your password when a program needs administrator rights; started on demand by `topbar`, which is the session's polkit agent |
 | `crates/auth-ui` | | Login UI and session-lock window shared by greeter and locker |
 | `crates/gfx` | | Shared software-rendering kit (tiny-skia shapes, variable-font text, SVG/PNG icons) |
 
@@ -23,7 +24,7 @@ Written for Arch-based distributions with labwc. Other wlroots compositors need 
 
 ```sh
 sudo pacman -S --needed rust labwc swaybg libxkbcommon adwaita-fonts adwaita-icon-theme papirus-icon-theme \
-  wireplumber networkmanager bluez bluez-utils power-profiles-daemon upower
+  wireplumber networkmanager bluez bluez-utils power-profiles-daemon upower polkit
 ```
 
 The gear beside a saved Wi-Fi network opens its profile, including Wi-Fi security,
@@ -36,7 +37,7 @@ absent, Settings can open NetworkManager's `nmtui-edit` in a supported terminal.
 git clone https://github.com/SeanPedersen/lowram-shell.git
 cd lowram-shell
 cargo build --release
-for program in system-menu dock topbar notifications lowram-settings lowram-lock; do
+for program in system-menu dock topbar notifications lowram-settings lowram-lock lowram-polkit-dialog; do
   install -Dm755 target/release/$program ~/.local/bin/$program
 done
 install -Dm644 packaging/settings/lowram-settings.svg \
@@ -55,7 +56,7 @@ Do this before enabling the lock screen. It asks for your password without locki
 
 ### 4. Start with the session
 
-Add to `~/.config/labwc/autostart` (stop mako first, it owns the same D-Bus name as `notifications`):
+Add to `~/.config/labwc/autostart` (stop mako first, it owns the same D-Bus name as `notifications`; and other polkit agents such as lxqt-policykit, `topbar` takes that role):
 
 ```sh
 ~/.local/bin/topbar &
@@ -64,6 +65,8 @@ Add to `~/.config/labwc/autostart` (stop mako first, it owns the same D-Bus name
 ~/.local/bin/system-menu --preload &
 ~/.local/bin/lowram-lock --daemon &
 ```
+
+Try the password dialog with `pkexec true`. `sudo` in a terminal keeps asking in the terminal.
 
 ### 5. Key bindings
 

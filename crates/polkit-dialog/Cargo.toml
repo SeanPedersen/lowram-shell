@@ -1,0 +1,15 @@
+[package]
+name = "polkit-dialog"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+auth-ui = { version = "0.1.0", path = "../auth-ui" }
+gfx = { version = "0.1.0", path = "../gfx" }
+smithay-client-toolkit = "0.20"
+wayland-client = "0.31.15"
+wayland-protocols = { version = "0.32", features = ["client"] }
+
+[[bin]]
+name = "lowram-polkit-dialog"
+path = "src/main.rs"

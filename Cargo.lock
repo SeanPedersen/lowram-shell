@@ -551,6 +551,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "polkit-dialog"
+version = "0.1.0"
+dependencies = [
+ "auth-ui",
+ "gfx",
+ "smithay-client-toolkit",
+ "wayland-client",
+ "wayland-protocols",
+]
+
+[[package]]
 name = "polling"
 version = "3.11.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
