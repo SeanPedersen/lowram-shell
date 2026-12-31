@@ -87,7 +87,6 @@ struct App {
     compositor: CompositorState,
     shm: Shm,
     layer_shell: LayerShell,
-    connection: Connection,
     qh: QueueHandle<App>,
     loop_handle: LoopHandle<'static, App>,
     messages: Sender<Msg>,
@@ -111,7 +110,7 @@ pub fn run(mode: StartMode) -> Result<(), String> {
     let qh = event_queue.handle();
     let mut event_loop: EventLoop<App> = EventLoop::try_new().map_err(|e| e.to_string())?;
     let loop_handle = event_loop.handle();
-    WaylandSource::new(connection.clone(), event_queue).insert(loop_handle.clone()).map_err(|e| e.to_string())?;
+    WaylandSource::new(connection, event_queue).insert(loop_handle.clone()).map_err(|e| e.to_string())?;
 
     let (messages, receiver) = channel::channel::<Msg>();
     loop_handle
@@ -141,7 +140,6 @@ pub fn run(mode: StartMode) -> Result<(), String> {
         compositor: CompositorState::bind(&globals, &qh).map_err(|e| e.to_string())?,
         shm: Shm::bind(&globals, &qh).map_err(|e| e.to_string())?,
         layer_shell: LayerShell::bind(&globals, &qh).map_err(|_| "compositor lacks wlr-layer-shell".to_owned())?,
-        connection,
         qh: qh.clone(),
         loop_handle,
         messages,

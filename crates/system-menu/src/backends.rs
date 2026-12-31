@@ -204,15 +204,6 @@ pub fn read_sinks() -> Vec<AudioSink> {
     parse_sinks(&read("wpctl", &["status"]))
 }
 
-/// The sink after the current default, wrapping around; `None` when there is nothing to switch to.
-pub fn next_sink(sinks: &[AudioSink]) -> Option<&AudioSink> {
-    if sinks.len() < 2 {
-        return None;
-    }
-    let current = sinks.iter().position(|sink| sink.is_default).unwrap_or(sinks.len() - 1);
-    sinks.get((current + 1) % sinks.len())
-}
-
 pub fn set_default_sink(id: u32) {
     fire(&["wpctl", "set-default", &id.to_string()]);
 }
@@ -389,12 +380,5 @@ mod tests {
         assert_eq!(sinks[0].name, "Built-in Audio Analog Stereo");
         assert!(!sinks[0].is_default);
         assert_eq!((sinks[1].id, sinks[1].name.as_str(), sinks[1].is_default), (65, "TG-116C", true));
-    }
-
-    #[test]
-    fn next_sink_wraps_and_needs_two() {
-        let sinks = parse_sinks(STATUS);
-        assert_eq!(next_sink(&sinks).map(|s| s.id), Some(52));
-        assert!(next_sink(&sinks[..1]).is_none());
     }
 }
